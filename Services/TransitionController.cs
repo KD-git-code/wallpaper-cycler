@@ -1,233 +1,491 @@
-using System.Drawing;
-using System.Drawing.Drawing2D;
-using System.Drawing.Imaging;
-using System.IO;
+using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Windows.Threading;
 using WallpaperCycle.Native;
 using Forms = System.Windows.Forms;
-using DrawingImage = System.Drawing.Image;
-using DrawingBitmap = System.Drawing.Bitmap;
-using DrawingGraphics = System.Drawing.Graphics;
-using DrawingRectangle = System.Drawing.Rectangle;
-using DrawingColor = System.Drawing.Color;
 
 namespace WallpaperCycle.Services;
 
-internal sealed class TransitionController
+/// <summary>
+/// Persistent desktop wallpaper host (swww / Lively style).
+/// Keeps one lightweight layered child surface per monitor docked behind SHELLDLL_DefView
+/// for the lifetime of the app. Idle CPU/GPU usage is 0% (WM_PAINT blits from the DIB),
+/// transitions start immediately with zero Explorer crossfade race, and Windows' real
+/// wallpaper is synced silently in the background behind our persistent host.
+/// </summary>
+internal sealed class TransitionController : IDisposable
 {
     private readonly DesktopWallpaperService _wallpaper;
+    private readonly List<MonitorSurface> _surfaces = new();
+    private DesktopLayer.Host? _host;
+    private IntPtr _winEventHook;
+    private NativeMethods.WinEventDelegate? _winEventProc;
+    private string? _currentWallpaperPath;
+    private string? _pendingSyncPath;
+    private bool _disposed;
 
     public TransitionController(DesktopWallpaperService wallpaper)
     {
         _wallpaper = wallpaper;
     }
 
-    public async Task PlayAsync(string? oldPath, string newPath, int durationMs, CancellationToken cancellationToken)
+    /// <summary>
+    /// Pre-initializes the persistent desktop host with the current wallpaper so
+    /// subsequent transitions only decode the incoming image.
+    /// </summary>
+    public async Task InitializeAsync(string? initialPath, CancellationToken cancellationToken = default)
     {
+        if (_disposed || _surfaces.Count > 0)
+            return;
+
+        var monitorSpecs = GetMonitorSpecs();
+        if (monitorSpecs.Length == 0)
+            return;
+
+        var decoded = await Task.Run(() =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return DecodeForMonitors(monitorSpecs, initialPath, fallbackSolid: true, cancellationToken);
+        }, cancellationToken).ConfigureAwait(true);
+
+        if (_disposed || _surfaces.Count > 0)
+            return;
+
+        EnsureSurfaces(monitorSpecs, decoded);
+        _currentWallpaperPath = initialPath;
+        Logger.Info("Persistent desktop host initialized.");
+    }
+
+    public async Task PlayAsync(
+        string? oldPath,
+        string newPath,
+        int durationMs,
+        CancellationToken cancellationToken,
+        Action? onAnimationStart = null)
+    {
+        if (_disposed)
+            return;
+
         Logger.Info($"Transition start: old='{oldPath}' new='{newPath}' durationMs={durationMs}");
 
-        var screens = Forms.Screen.AllScreens;
-        if (screens.Length == 0)
+        var monitorSpecs = GetMonitorSpecs();
+        if (monitorSpecs.Length == 0)
         {
             _wallpaper.Apply(newPath);
             return;
         }
 
-        var host = DesktopLayer.TryAcquire();
-        Logger.Info(host is null
-            ? "Desktop host: unavailable"
-            : $"Desktop host: parent=0x{host.Value.Parent.ToInt64():X} insertAfter=0x{host.Value.InsertAfter.ToInt64():X}");
+        // Check if our persistent surfaces are already live and match the current monitors + Progman.
+        var canReuseExisting = SurfacesMatch(monitorSpecs);
 
-        var sessions = new List<MonitorSession>(screens.Length);
+        // Decode on background thread(s). When reusing persistent surfaces, we already have
+        // the exact live framebuffer in memory — only decode newPath!
+        var (oldDecoded, newDecoded) = await Task.Run(() =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            uint[][]? oldPerMonitor = null;
+            uint[][]? newPerMonitor = null;
+
+            if (canReuseExisting)
+            {
+                newPerMonitor = DecodeForMonitors(monitorSpecs, newPath, fallbackSolid: false, cancellationToken);
+            }
+            else
+            {
+                Parallel.Invoke(
+                    () => oldPerMonitor = DecodeForMonitors(monitorSpecs, oldPath, fallbackSolid: true, cancellationToken),
+                    () => newPerMonitor = DecodeForMonitors(monitorSpecs, newPath, fallbackSolid: false, cancellationToken));
+            }
+
+            if (newPerMonitor is null)
+                throw new InvalidOperationException("Failed to decode the next wallpaper: " + newPath);
+
+            return (oldPerMonitor, newPerMonitor);
+        }, cancellationToken).ConfigureAwait(true);
+
+        if (_disposed)
+            return;
+
+        cancellationToken.ThrowIfCancellationRequested();
+
+        // Re-check after async decode in case display settings changed mid-decode.
+        if (!SurfacesMatch(monitorSpecs))
+        {
+            oldDecoded ??= await Task.Run(
+                () => DecodeForMonitors(monitorSpecs, oldPath, fallbackSolid: true, cancellationToken),
+                cancellationToken).ConfigureAwait(true);
+
+            EnsureSurfaces(monitorSpecs, oldDecoded!);
+        }
+
+        // Prepare start buffers: snapshot the live DIB framebuffer so even an interrupted
+        // mid-iris transition expands seamlessly from what is currently on screen.
+        var startBuffers = new uint[_surfaces.Count][];
+        for (var i = 0; i < _surfaces.Count; i++)
+        {
+            startBuffers[i] = _surfaces[i].SnapshotFramebuffer();
+            _surfaces[i].ResetCompositor();
+        }
+
+        var dwmFlushAvailable = true;
+        var timerPeriodActive = false;
 
         try
         {
-            foreach (var screen in screens)
+            // Latch z-order before starting the reveal.
+            foreach (var s in _surfaces)
+                s.Reassert();
+
+            Logger.Info("Phase B: animation begin (persistent host)");
+            onAnimationStart?.Invoke();
+
+            var duration = TimeSpan.FromMilliseconds(Math.Max(250, durationMs));
+            var animClock = Stopwatch.StartNew();
+            var frameCount = 0;
+
+            while (true)
             {
-                var bounds = new RECT
+                if (cancellationToken.IsCancellationRequested)
                 {
-                    Left = screen.Bounds.Left,
-                    Top = screen.Bounds.Top,
-                    Right = screen.Bounds.Right,
-                    Bottom = screen.Bounds.Bottom
-                };
-
-                Logger.Info($"Monitor {screen.DeviceName}: {bounds.Width}x{bounds.Height} at ({bounds.Left},{bounds.Top})");
-
-                var oldBmp = LoadCoverBitmap(oldPath, bounds.Width, bounds.Height);
-                var newBmp = LoadCoverBitmap(newPath, bounds.Width, bounds.Height);
-                if (newBmp is null)
-                    throw new InvalidOperationException("Failed to decode the next wallpaper: " + newPath);
-
-                // Fallback solid if old missing.
-                oldBmp ??= new DrawingBitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppPArgb);
-                if (oldBmp.Width != bounds.Width || oldBmp.Height != bounds.Height)
-                {
-                    // already cover-scaled in LoadCoverBitmap
+                    // Snapshot whatever partial frame is currently on screen so the interrupting
+                    // transition expands seamlessly from here.
+                    foreach (var s in _surfaces)
+                        s.SnapshotFramebuffer();
+                    cancellationToken.ThrowIfCancellationRequested();
                 }
 
-                Logger.Info($"Images loaded: old={oldBmp.Width}x{oldBmp.Height} new={newBmp.Width}x{newBmp.Height}");
+                var t = Math.Clamp(animClock.Elapsed.TotalMilliseconds / duration.TotalMilliseconds, 0.0, 1.0);
+                var eased = 1.0 - Math.Pow(1.0 - t, 3.0);
 
-                var session = MonitorSession.Create(bounds, oldBmp, newBmp, host);
-                sessions.Add(session);
-                Logger.Info($"Session hwnd=0x{session.Hwnd.ToInt64():X} behindIcons={session.BehindIcons}");
-            }
-
-            // Present radius=0 (old wallpaper only) under the icons — several
-            // frames so the cover is solid before we touch the real wallpaper.
-            for (var i = 0; i < 8; i++)
-            {
-                foreach (var s in sessions)
+                for (var i = 0; i < _surfaces.Count; i++)
                 {
-                    s.Present(0);
-                    s.ReassertBehindIcons();
+                    var s = _surfaces[i];
+                    s.Reassert();
+                    s.RenderFrame(startBuffers[i], newDecoded[i], eased * s.MaxRadius);
                 }
-                await Task.Delay(16, cancellationToken).ConfigureAwait(true);
+
+                frameCount++;
+                if (frameCount == 1 || frameCount % 30 == 0 || t >= 1.0)
+                    Logger.Info($"Frame {frameCount}: t={t:F3} radius={eased * _surfaces[0].MaxRadius:F1}");
+
+                if (t >= 1.0)
+                    break;
+
+                (dwmFlushAvailable, timerPeriodActive) = await WaitVSyncAsync(dwmFlushAvailable, timerPeriodActive, cancellationToken).ConfigureAwait(true);
             }
 
-            // Phase A: commit under static OLD cover. Immediately re-blit +
-            // reassert z-order so any one-frame shell paint of the NEW image
-            // stays under our child (that was the start flicker).
-            Logger.Info("Phase A: committing wallpaper under static old cover");
-            _wallpaper.Apply(newPath);
-
-            // Immediate aggressive re-cover right after the call
-            for (var i = 0; i < 12; i++)
+            // Commit final 100% frame into each persistent surface's backing store.
+            for (var i = 0; i < _surfaces.Count; i++)
             {
-                foreach (var s in sessions)
-                {
-                    s.Present(0);
-                    s.ReassertBehindIcons();
-                }
-                await Task.Delay(8, cancellationToken).ConfigureAwait(true);
+                _surfaces[i].CommitFinalFrame(newDecoded[i]);
+                _surfaces[i].Reassert();
             }
 
-            // Remaining settle — shorter now that the post-Apply burst covers the flash.
-            const int settleMs = 300;
-            const int stepMs = 33;
-            var settleSteps = settleMs / stepMs;
-            for (var i = 0; i < settleSteps; i++)
-            {
-                await Task.Delay(stepMs, cancellationToken).ConfigureAwait(true);
-                foreach (var s in sessions)
-                {
-                    s.Present(0);
-                    s.ReassertBehindIcons();
-                }
-            }
-            Logger.Info("Phase A settle complete");
+            _currentWallpaperPath = newPath;
+            _pendingSyncPath = newPath;
+            _wallpaper.PrepareSilent(newPath);
 
-            // Phase B: iris is cosmetic only — real desktop is already new.
-            Logger.Info("Phase B: animation begin");
-            await AnimateAsync(sessions, durationMs, cancellationToken).ConfigureAwait(true);
-            Logger.Info("Phase B: animation complete");
-
-            // Hold the final frame briefly so the last iris radius is solid.
-            foreach (var s in sessions)
-                s.Present(s.MaxRadius);
-
-            for (var i = 0; i < 3; i++)
-            {
-                await Task.Delay(30, cancellationToken).ConfigureAwait(true);
-                foreach (var s in sessions)
-                {
-                    s.Present(s.MaxRadius);
-                    s.ReassertBehindIcons();
-                }
-            }
-
-            // Phase C: soft remove; desktop already matches the final frame.
-            foreach (var s in sessions)
-                s.HideSoft();
-            await Task.Delay(50, cancellationToken).ConfigureAwait(true);
-
-            Logger.Info("Transition finished");
-        }
-        catch (Exception ex)
-        {
-            Logger.Error("Transition failed", ex);
-            throw;
+            Logger.Info($"Phase B: animation complete ({frameCount} frames); persistent host holding final frame");
         }
         finally
         {
-            foreach (var s in sessions)
-                s.Dispose();
-            Logger.Info("Overlay windows disposed");
+            if (timerPeriodActive)
+            {
+                NativeMethods.timeEndPeriod(1);
+            }
         }
     }
 
-    private static async Task AnimateAsync(List<MonitorSession> sessions, int durationMs, CancellationToken cancellationToken)
+    /// <summary>
+    /// Rebuilds persistent surfaces if monitor topology or DPI changed.
+    /// </summary>
+    public async void HandleDisplaySettingsChanged()
     {
-        var duration = TimeSpan.FromMilliseconds(Math.Max(250, durationMs));
-        var clock = System.Diagnostics.Stopwatch.StartNew();
-        var frameCount = 0;
-        var frameBudget = TimeSpan.FromMilliseconds(1000.0 / 60.0);
-
-        while (true)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            var elapsed = clock.Elapsed;
-            var t = Math.Clamp(elapsed.TotalMilliseconds / duration.TotalMilliseconds, 0.0, 1.0);
-            var eased = 1.0 - Math.Pow(1.0 - t, 3.0);
-
-            foreach (var s in sessions)
-                s.Present(eased * s.MaxRadius);
-
-            frameCount++;
-            if (frameCount == 1 || frameCount % 15 == 0 || t >= 1.0)
-                Logger.Info($"Frame {frameCount}: t={t:F3} radius={eased * sessions[0].MaxRadius:F1}");
-
-            if (t >= 1.0)
-                break;
-
-            var next = frameBudget - (clock.Elapsed - elapsed);
-            if (next > TimeSpan.Zero)
-                await Task.Delay(next, cancellationToken).ConfigureAwait(true);
-            else
-                await Dispatcher.Yield(DispatcherPriority.Background);
-        }
-
-        Logger.Info($"Animation frames presented: {frameCount}");
-    }
-
-    private static DrawingBitmap? LoadCoverBitmap(string? path, int pixelWidth, int pixelHeight)
-    {
-        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
-        {
-            Logger.Warn($"Image path missing: '{path}'");
-            return null;
-        }
+        if (_disposed)
+            return;
 
         try
         {
-            using var src = DrawingImage.FromFile(path);
-            var bmp = new DrawingBitmap(pixelWidth, pixelHeight, PixelFormat.Format32bppPArgb);
-            using (var g = DrawingGraphics.FromImage(bmp))
-            {
-                g.Clear(DrawingColor.Black);
-                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-                var scale = Math.Max((double)pixelWidth / src.Width, (double)pixelHeight / src.Height);
-                var w = (int)Math.Round(src.Width * scale);
-                var h = (int)Math.Round(src.Height * scale);
-                var x = (pixelWidth - w) / 2;
-                var y = (pixelHeight - h) / 2;
-                g.DrawImage(src, x, y, w, h);
-            }
-            Logger.Info($"Decoded '{Path.GetFileName(path)}' -> {pixelWidth}x{pixelHeight}");
-            return bmp;
+            var monitorSpecs = GetMonitorSpecs();
+            if (monitorSpecs.Length == 0 || SurfacesMatch(monitorSpecs))
+                return;
+
+            Logger.Info("Rebuilding persistent desktop host for updated display settings.");
+            var path = _currentWallpaperPath ?? _wallpaper.GetCurrentWallpaper();
+            var decoded = await Task.Run(
+                () => DecodeForMonitors(monitorSpecs, path, fallbackSolid: true, CancellationToken.None)).ConfigureAwait(true);
+
+            if (_disposed)
+                return;
+
+            EnsureSurfaces(monitorSpecs, decoded);
         }
         catch (Exception ex)
         {
-            Logger.Error("Failed to load image " + path, ex);
-            return null;
+            Logger.Error("Failed to rebuild persistent host after display change", ex);
         }
     }
 
-    private sealed class MonitorSession : IDisposable
+    /// <summary>
+    /// Reasserts z-order and repaints persistent surfaces after session unlock.
+    /// </summary>
+    public void HandleSessionUnlock()
     {
-        private const string WindowClassName = "WallpaperCycleTransitionHost";
+        if (_disposed || _surfaces.Count == 0)
+            return;
+
+        if (_host is { } host && !NativeMethods.IsWindow(host.Parent))
+        {
+            HandleDisplaySettingsChanged();
+            return;
+        }
+
+        foreach (var s in _surfaces)
+        {
+            s.Reassert();
+            s.Blit();
+        }
+    }
+
+    /// <summary>
+    /// Commits any pending Windows wallpaper update via IDesktopWallpaper.
+    /// Called on session lock, shutdown/logoff, and app exit — never mid-session —
+    /// so Explorer's WorkerW crossfade can never flash over the persistent host.
+    /// </summary>
+    public void FlushPendingSync()
+    {
+        var path = _pendingSyncPath;
+        _pendingSyncPath = null;
+
+        if (string.IsNullOrWhiteSpace(path))
+            return;
+
+        try
+        {
+            Logger.Info("Syncing Windows wallpaper on lock/exit: " + path);
+            _wallpaper.Apply(path);
+
+            foreach (var s in _surfaces)
+            {
+                if (s.Reassert())
+                    s.Blit();
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.Error("Windows wallpaper sync failed", ex);
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+            return;
+        _disposed = true;
+
+        // Flush pending real wallpaper commit BEFORE tearing down persistent surfaces
+        // so Windows already displays the latest wallpaper when our windows close.
+        FlushPendingSync();
+        TeardownSurfaces();
+        Logger.Info("Persistent desktop host disposed.");
+    }
+
+    private bool SurfacesMatch((string DeviceName, RECT Bounds)[] specs)
+    {
+        if (_surfaces.Count != specs.Length || _surfaces.Count == 0)
+            return false;
+
+        if (_host is { } host && !NativeMethods.IsWindow(host.Parent))
+            return false;
+
+        for (var i = 0; i < specs.Length; i++)
+        {
+            var a = _surfaces[i].Bounds;
+            var b = specs[i].Bounds;
+            if (a.Left != b.Left || a.Top != b.Top || a.Right != b.Right || a.Bottom != b.Bottom)
+                return false;
+
+            if (!NativeMethods.IsWindow(_surfaces[i].Hwnd))
+                return false;
+        }
+
+        return true;
+    }
+
+    private void EnsureSurfaces((string DeviceName, RECT Bounds)[] specs, uint[][] initialPixels)
+    {
+        TeardownSurfaces();
+
+        _host = DesktopLayer.TryAcquire();
+        Logger.Info(_host is null
+            ? "Desktop host: unavailable (using topmost fallback)"
+            : $"Desktop host: parent=0x{_host.Value.Parent.ToInt64():X} insertAfter=0x{_host.Value.InsertAfter.ToInt64():X}");
+
+        for (var i = 0; i < specs.Length; i++)
+        {
+            var spec = specs[i];
+            Logger.Info($"Persistent surface {spec.DeviceName}: {spec.Bounds.Width}x{spec.Bounds.Height} at ({spec.Bounds.Left},{spec.Bounds.Top})");
+            var surface = MonitorSurface.Create(spec.Bounds, initialPixels[i], _host);
+            _surfaces.Add(surface);
+        }
+
+        InstallWinEventHook();
+    }
+
+    private void TeardownSurfaces()
+    {
+        UninstallWinEventHook();
+
+        foreach (var s in _surfaces)
+            s.Dispose();
+        _surfaces.Clear();
+        _host = null;
+    }
+
+    private void InstallWinEventHook()
+    {
+        UninstallWinEventHook();
+
+        if (_host is not { } host || host.Parent == IntPtr.Zero || host.InsertAfter == IntPtr.Zero)
+            return;
+
+        var tid = NativeMethods.GetWindowThreadProcessId(host.Parent, out var pid);
+        if (pid == 0 || tid == 0)
+            return;
+
+        _winEventProc = OnWinEvent;
+        _winEventHook = NativeMethods.SetWinEventHook(
+            NativeMethods.EVENT_OBJECT_CREATE,
+            NativeMethods.EVENT_OBJECT_REORDER,
+            IntPtr.Zero,
+            _winEventProc,
+            pid,
+            tid,
+            NativeMethods.WINEVENT_OUTOFCONTEXT);
+
+        Logger.Info(_winEventHook != IntPtr.Zero
+            ? $"Installed WinEvent z-order guard on Progman pid={pid} tid={tid}."
+            : "Failed to install WinEvent z-order guard.");
+    }
+
+    private void UninstallWinEventHook()
+    {
+        if (_winEventHook != IntPtr.Zero)
+        {
+            NativeMethods.UnhookWinEvent(_winEventHook);
+            _winEventHook = IntPtr.Zero;
+        }
+        _winEventProc = null;
+    }
+
+    private void OnWinEvent(
+        IntPtr hWinEventHook,
+        uint eventType,
+        IntPtr hwnd,
+        int idObject,
+        int idChild,
+        uint dwEventThread,
+        uint dwmsEventTime)
+    {
+        if (_disposed || _surfaces.Count == 0)
+            return;
+
+        // Only react to top-level/child window events (OBJID_WINDOW == 0).
+        if (idObject != 0)
+            return;
+
+        foreach (var s in _surfaces)
+        {
+            if (s.Reassert())
+                s.Blit();
+        }
+    }
+
+    private static (string DeviceName, RECT Bounds)[] GetMonitorSpecs()
+    {
+        var screens = Forms.Screen.AllScreens;
+        var specs = new (string DeviceName, RECT Bounds)[screens.Length];
+        for (var i = 0; i < screens.Length; i++)
+        {
+            var s = screens[i];
+            specs[i] = (
+                s.DeviceName,
+                new RECT
+                {
+                    Left = s.Bounds.Left,
+                    Top = s.Bounds.Top,
+                    Right = s.Bounds.Right,
+                    Bottom = s.Bounds.Bottom
+                });
+        }
+        return specs;
+    }
+
+    private static uint[][] DecodeForMonitors(
+        (string DeviceName, RECT Bounds)[] monitorSpecs,
+        string? path,
+        bool fallbackSolid,
+        CancellationToken cancellationToken)
+    {
+        var uniqueSizes = new HashSet<(int w, int h)>();
+        foreach (var spec in monitorSpecs)
+            uniqueSizes.Add((spec.Bounds.Width, spec.Bounds.Height));
+
+        var sizeResults = new ConcurrentDictionary<(int w, int h), uint[]>();
+
+        Parallel.ForEach(uniqueSizes, size =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var px = ImageLoader.LoadCoverBgra32(path, size.w, size.h);
+            if (px is null)
+            {
+                if (!fallbackSolid)
+                    throw new InvalidOperationException("Failed to decode wallpaper: " + path);
+                px = ImageLoader.CreateSolidBgra32(size.w, size.h);
+            }
+            sizeResults[size] = px;
+        });
+
+        var result = new uint[monitorSpecs.Length][];
+        for (var i = 0; i < monitorSpecs.Length; i++)
+        {
+            var b = monitorSpecs[i].Bounds;
+            result[i] = sizeResults[(b.Width, b.Height)];
+        }
+        return result;
+    }
+
+    private static async Task<(bool dwmFlushAvailable, bool timerPeriodActive)> WaitVSyncAsync(
+        bool dwmFlushAvailable,
+        bool timerPeriodActive,
+        CancellationToken cancellationToken)
+    {
+        if (dwmFlushAvailable)
+        {
+            var hr = await Task.Run(NativeMethods.DwmFlush, cancellationToken).ConfigureAwait(true);
+            if (hr == 0)
+                return (true, timerPeriodActive);
+
+            Logger.Warn($"DwmFlush failed (hr=0x{hr:X8}); falling back to high-res timer.");
+            dwmFlushAvailable = false;
+        }
+
+        if (!timerPeriodActive)
+        {
+            NativeMethods.timeBeginPeriod(1);
+            timerPeriodActive = true;
+        }
+
+        await Task.Delay(16, cancellationToken).ConfigureAwait(true);
+        return (false, true);
+    }
+
+    private sealed class MonitorSurface : IDisposable
+    {
+        private const string WindowClassName = "WallpaperCyclePersistentHost";
+        private static readonly ConcurrentDictionary<IntPtr, MonitorSurface> ActiveSurfaces = new();
         private static bool _classRegistered;
         private static NativeMethods.WndProc? _wndProcKeepAlive;
 
@@ -236,9 +494,7 @@ internal sealed class TransitionController
             if (_classRegistered)
                 return;
 
-            // Keep the delegate alive for the lifetime of the process.
-            _wndProcKeepAlive = static (hWnd, msg, wParam, lParam) =>
-                NativeMethods.DefWindowProc(hWnd, msg, wParam, lParam);
+            _wndProcKeepAlive = WndProc;
 
             var wc = new WNDCLASSEX
             {
@@ -250,7 +506,7 @@ internal sealed class TransitionController
                 hInstance = NativeMethods.GetModuleHandle(null),
                 hIcon = IntPtr.Zero,
                 hCursor = IntPtr.Zero,
-                hbrBackground = IntPtr.Zero, // no background erase -> no white flash
+                hbrBackground = IntPtr.Zero,
                 lpszMenuName = null,
                 lpszClassName = WindowClassName,
                 hIconSm = IntPtr.Zero
@@ -260,18 +516,38 @@ internal sealed class TransitionController
             if (atom == 0)
             {
                 var err = NativeMethods.GetLastError();
-                // 1410 = class already exists
                 if (err != 1410)
                     throw new InvalidOperationException("RegisterClassEx failed err=" + err);
             }
+
             _classRegistered = true;
-            Logger.Info("Registered transition window class (no background brush).");
         }
 
-        private readonly RECT _bounds;
-        private readonly DrawingBitmap _oldBmp;
-        private readonly DrawingBitmap _newBmp;
-        private readonly DrawingBitmap _frame;
+        private static IntPtr WndProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam)
+        {
+            switch (msg)
+            {
+                case NativeMethods.WM_ERASEBKGND:
+                    return new IntPtr(1);
+
+                case NativeMethods.WM_NCHITTEST:
+                    return new IntPtr(NativeMethods.HTTRANSPARENT);
+
+                case NativeMethods.WM_PAINT:
+                    if (ActiveSurfaces.TryGetValue(hWnd, out var surface))
+                    {
+                        surface.HandlePaint();
+                        return IntPtr.Zero;
+                    }
+                    break;
+            }
+
+            return NativeMethods.DefWindowProc(hWnd, msg, wParam, lParam);
+        }
+
+        private readonly IrisCompositor _compositor;
+        private readonly DesktopLayer.Host? _host;
+        private uint[] _currentPixels;
         private IntPtr _hwnd;
         private readonly IntPtr _screenDc;
         private readonly IntPtr _memDc;
@@ -280,53 +556,50 @@ internal sealed class TransitionController
         private readonly IntPtr _oldSelect;
         private bool _disposed;
 
-        private MonitorSession(
+        private MonitorSurface(
             RECT bounds,
-            DrawingBitmap oldBmp,
-            DrawingBitmap newBmp,
+            uint[] initialPixels,
+            IrisCompositor compositor,
+            DesktopLayer.Host? host,
             IntPtr hwnd,
             IntPtr screenDc,
             IntPtr memDc,
             IntPtr dib,
             IntPtr bits,
-            IntPtr oldSelect,
-            bool behindIcons)
+            IntPtr oldSelect)
         {
-            _bounds = bounds;
-            _oldBmp = oldBmp;
-            _newBmp = newBmp;
+            Bounds = bounds;
+            _currentPixels = initialPixels;
+            _compositor = compositor;
+            _host = host;
             _hwnd = hwnd;
             _screenDc = screenDc;
             _memDc = memDc;
             _dib = dib;
             _bits = bits;
             _oldSelect = oldSelect;
-            BehindIcons = behindIcons;
-            MaxRadius = Math.Sqrt((bounds.Width / 2.0) * (bounds.Width / 2.0) + (bounds.Height / 2.0) * (bounds.Height / 2.0));
-            _frame = new DrawingBitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppPArgb);
         }
 
+        public RECT Bounds { get; }
         public IntPtr Hwnd => _hwnd;
-        public double MaxRadius { get; }
-        public bool BehindIcons { get; }
+        public double MaxRadius => _compositor.MaxRadius;
+        public bool BehindIcons => _host is not null;
 
-        public static MonitorSession Create(RECT bounds, DrawingBitmap oldBmp, DrawingBitmap newBmp, DesktopLayer.Host? host)
+        public static MonitorSurface Create(RECT bounds, uint[] initialPixels, DesktopLayer.Host? host)
         {
             var w = bounds.Width;
             var h = bounds.Height;
 
             EnsureWindowClass();
 
-            // Create a layered popup first; reparent to Progman if host is available.
-            // WS_EX_NOREDIRECTIONBITMAP helps on Windows 11 raised-desktop mode.
             var ex = NativeMethods.WS_EX_LAYERED | NativeMethods.WS_EX_NOACTIVATE |
                      NativeMethods.WS_EX_TOOLWINDOW | NativeMethods.WS_EX_TRANSPARENT;
-            var style = NativeMethods.WS_POPUP | NativeMethods.WS_VISIBLE;
+            var style = NativeMethods.WS_POPUP;
 
             var hwnd = NativeMethods.CreateWindowEx(
                 ex,
                 WindowClassName,
-                "WallpaperCycleTransition",
+                "WallpaperCycleHost",
                 style,
                 bounds.Left,
                 bounds.Top,
@@ -338,121 +611,132 @@ internal sealed class TransitionController
                 IntPtr.Zero);
 
             if (hwnd == IntPtr.Zero)
-                throw new InvalidOperationException(
-                    "CreateWindowEx failed err=" + NativeMethods.GetLastError());
+                throw new InvalidOperationException("CreateWindowEx failed err=" + NativeMethods.GetLastError());
 
-            bool behindIcons = false;
-            if (host is { } desktopHost)
-            {
-                DesktopLayer.Attach(hwnd, desktopHost, bounds);
-                behindIcons = true;
-                Logger.Info("Overlay attached under desktop icons (GDI layered child).");
-            }
-            else
-            {
-                // Topmost uses UpdateLayeredWindow (app-managed). Do NOT call
-                // SetLayeredWindowAttributes — that switches to system-managed mode
-                // and makes ULW a no-op (invisible bridge → snap/fade on hide).
-                NativeMethods.SetWindowPos(
-                    hwnd,
-                    NativeMethods.HWND_TOPMOST,
-                    bounds.Left, bounds.Top, w, h,
-                    NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_SHOWWINDOW |
-                    NativeMethods.SWP_FRAMECHANGED);
-                Logger.Info("GDI overlay topmost (ULW mode, no LWA).");
-            }
+            var screenDc = IntPtr.Zero;
+            var memDc = IntPtr.Zero;
+            var dib = IntPtr.Zero;
+            var oldSelect = IntPtr.Zero;
 
-            var screenDc = NativeMethods.GetDC(IntPtr.Zero);
-            var memDc = NativeMethods.CreateCompatibleDC(screenDc);
-
-            var bmi = new BITMAPINFO
+            try
             {
-                bmiHeader = new BITMAPINFOHEADER
+                screenDc = NativeMethods.GetDC(IntPtr.Zero);
+                memDc = NativeMethods.CreateCompatibleDC(screenDc);
+
+                var bmi = new BITMAPINFO
                 {
-                    biSize = Marshal.SizeOf<BITMAPINFOHEADER>(),
-                    biWidth = w,
-                    biHeight = -h, // top-down
-                    biPlanes = 1,
-                    biBitCount = 32,
-                    biCompression = NativeMethods.BI_RGB
+                    bmiHeader = new BITMAPINFOHEADER
+                    {
+                        biSize = Marshal.SizeOf<BITMAPINFOHEADER>(),
+                        biWidth = w,
+                        biHeight = -h, // top-down BGRA32
+                        biPlanes = 1,
+                        biBitCount = 32,
+                        biCompression = NativeMethods.BI_RGB
+                    }
+                };
+
+                dib = NativeMethods.CreateDIBSection(memDc, ref bmi, NativeMethods.DIB_RGB_COLORS, out var bits, IntPtr.Zero, 0);
+                if (dib == IntPtr.Zero || bits == IntPtr.Zero)
+                    throw new InvalidOperationException("CreateDIBSection failed.");
+
+                oldSelect = NativeMethods.SelectObject(memDc, dib);
+
+                var compositor = new IrisCompositor(w, h);
+                var surface = new MonitorSurface(bounds, initialPixels, compositor, host, hwnd, screenDc, memDc, dib, bits, oldSelect);
+
+                surface.WritePixelsToDib(initialPixels);
+                ActiveSurfaces[hwnd] = surface;
+
+                if (host is { } desktopHost)
+                {
+                    DesktopLayer.Attach(hwnd, desktopHost, bounds);
                 }
-            };
+                else
+                {
+                    NativeMethods.SetWindowPos(
+                        hwnd,
+                        NativeMethods.HWND_BOTTOM,
+                        bounds.Left, bounds.Top, w, h,
+                        NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_SHOWWINDOW |
+                        NativeMethods.SWP_FRAMECHANGED);
+                }
 
-            var dib = NativeMethods.CreateDIBSection(memDc, ref bmi, NativeMethods.DIB_RGB_COLORS, out var bits, IntPtr.Zero, 0);
-            if (dib == IntPtr.Zero || bits == IntPtr.Zero)
-                throw new InvalidOperationException("CreateDIBSection failed.");
-
-            var oldSelect = NativeMethods.SelectObject(memDc, dib);
-
-            return new MonitorSession(bounds, oldBmp, newBmp, hwnd, screenDc, memDc, dib, bits, oldSelect, behindIcons);
+                surface.Blit();
+                return surface;
+            }
+            catch
+            {
+                ActiveSurfaces.TryRemove(hwnd, out _);
+                if (oldSelect != IntPtr.Zero && memDc != IntPtr.Zero)
+                    NativeMethods.SelectObject(memDc, oldSelect);
+                if (dib != IntPtr.Zero)
+                    NativeMethods.DeleteObject(dib);
+                if (memDc != IntPtr.Zero)
+                    NativeMethods.DeleteDC(memDc);
+                if (screenDc != IntPtr.Zero)
+                    NativeMethods.ReleaseDC(IntPtr.Zero, screenDc);
+                NativeMethods.DestroyWindow(hwnd);
+                throw;
+            }
         }
 
-        public void Present(double radius)
+        public void ResetCompositor() => _compositor.Reset();
+
+        public unsafe uint[] SnapshotFramebuffer()
+        {
+            var total = Bounds.Width * Bounds.Height;
+            var snapshot = new uint[total];
+            var src = new ReadOnlySpan<uint>((void*)_bits, total);
+            src.CopyTo(snapshot);
+            _currentPixels = snapshot;
+            return snapshot;
+        }
+
+        public unsafe void RenderFrame(uint[] startPixels, uint[] targetPixels, double radius)
         {
             if (_disposed)
                 return;
 
-            var w = _bounds.Width;
-            var h = _bounds.Height;
+            var target = new Span<uint>((void*)_bits, Bounds.Width * Bounds.Height);
+            _compositor.Render(startPixels, targetPixels, target, radius);
+            Blit();
+        }
 
-            using (var g = DrawingGraphics.FromImage(_frame))
-            {
-                g.CompositingMode = CompositingMode.SourceCopy;
-                g.InterpolationMode = InterpolationMode.NearestNeighbor;
-                g.SmoothingMode = SmoothingMode.None;
-                g.PixelOffsetMode = PixelOffsetMode.None;
+        public unsafe void CommitFinalFrame(uint[] targetPixels)
+        {
+            if (_disposed)
+                return;
 
-                g.DrawImage(_oldBmp, 0, 0, w, h);
+            var target = new Span<uint>((void*)_bits, Bounds.Width * Bounds.Height);
+            _compositor.Render(_currentPixels, targetPixels, target, MaxRadius + 2.0);
+            _currentPixels = targetPixels;
+            Blit();
+        }
 
-                if (radius > 0.5)
-                {
-                    g.CompositingMode = CompositingMode.SourceOver;
-                    g.SmoothingMode = SmoothingMode.AntiAlias;
-                    using var path = new GraphicsPath();
-                    var d = (float)(radius * 2.0);
-                    path.AddEllipse((float)(w / 2.0 - radius), (float)(h / 2.0 - radius), d, d);
-                    g.SetClip(path);
-                    g.DrawImage(_newBmp, 0, 0, w, h);
-                    g.ResetClip();
-                }
-            }
+        private unsafe void WritePixelsToDib(uint[] pixels)
+        {
+            var total = Bounds.Width * Bounds.Height;
+            var target = new Span<uint>((void*)_bits, total);
+            pixels.AsSpan(0, total).CopyTo(target);
+        }
 
-            // Copy into the DIB selected into _memDc.
-            var data = _frame.LockBits(
-                new DrawingRectangle(0, 0, w, h),
-                ImageLockMode.ReadOnly,
-                PixelFormat.Format32bppPArgb);
-            try
-            {
-                var rowBytes = w * 4;
-                var buf = new byte[rowBytes];
-                for (int y = 0; y < h; y++)
-                {
-                    Marshal.Copy(IntPtr.Add(data.Scan0, y * data.Stride), buf, 0, rowBytes);
-                    for (int x = 0; x < w; x++)
-                        buf[x * 4 + 3] = 255;
-                    Marshal.Copy(buf, 0, IntPtr.Add(_bits, y * rowBytes), rowBytes);
-                }
-            }
-            finally
-            {
-                _frame.UnlockBits(data);
-            }
+        public unsafe void Blit()
+        {
+            if (_disposed || _hwnd == IntPtr.Zero)
+                return;
+
+            var w = Bounds.Width;
+            var h = Bounds.Height;
 
             if (BehindIcons)
             {
-                // Progman child: LWA + BitBlt into window DC.
                 var wndDc = NativeMethods.GetDC(_hwnd);
                 if (wndDc == IntPtr.Zero)
-                {
-                    Logger.Warn($"GetDC failed for hwnd=0x{_hwnd.ToInt64():X}");
                     return;
-                }
                 try
                 {
-                    var ok = NativeMethods.BitBlt(wndDc, 0, 0, w, h, _memDc, 0, 0, NativeMethods.SRCCOPY);
-                    if (!ok)
-                        Logger.Warn($"BitBlt failed err={NativeMethods.GetLastError()} hwnd=0x{_hwnd.ToInt64():X}");
+                    NativeMethods.BitBlt(wndDc, 0, 0, w, h, _memDc, 0, 0, NativeMethods.SRCCOPY);
                 }
                 finally
                 {
@@ -461,7 +745,6 @@ internal sealed class TransitionController
             }
             else
             {
-                // Top-level topmost: UpdateLayeredWindow is reliable.
                 var pptSrc = new POINT(0, 0);
                 var blend = new BLENDFUNCTION
                 {
@@ -471,71 +754,46 @@ internal sealed class TransitionController
                     AlphaFormat = NativeMethods.AC_SRC_ALPHA
                 };
                 var size = new SIZE(w, h);
-                var pptDst = new POINT(_bounds.Left, _bounds.Top);
-                var sizePtr = Marshal.AllocHGlobal(Marshal.SizeOf<SIZE>());
-                var dstPtr = Marshal.AllocHGlobal(Marshal.SizeOf<POINT>());
-                try
-                {
-                    Marshal.StructureToPtr(size, sizePtr, false);
-                    Marshal.StructureToPtr(pptDst, dstPtr, false);
-                    // ULW requires app-managed layered mode — clear LWA by not using it;
-                    // ensure WS_EX_LAYERED and push pixels.
-                    var ok = NativeMethods.UpdateLayeredWindow(
-                        _hwnd, _screenDc, dstPtr, sizePtr, _memDc,
-                        ref pptSrc, 0, ref blend, NativeMethods.ULW_ALPHA);
-                    if (!ok)
-                        Logger.Warn($"UpdateLayeredWindow failed err={NativeMethods.GetLastError()} hwnd=0x{_hwnd.ToInt64():X}");
-                }
-                finally
-                {
-                    Marshal.FreeHGlobal(sizePtr);
-                    Marshal.FreeHGlobal(dstPtr);
-                }
+                var pptDst = new POINT(Bounds.Left, Bounds.Top);
+
+                NativeMethods.UpdateLayeredWindow(
+                    _hwnd,
+                    _screenDc,
+                    (IntPtr)(&pptDst),
+                    (IntPtr)(&size),
+                    _memDc,
+                    ref pptSrc,
+                    0,
+                    ref blend,
+                    NativeMethods.ULW_ALPHA);
             }
         }
 
-        public void ReassertBehindIcons()
-        {
-            if (_disposed || _hwnd == IntPtr.Zero || !BehindIcons)
-                return;
-
-            var progman = NativeMethods.FindWindow("Progman", "Program Manager");
-            if (progman == IntPtr.Zero)
-                progman = NativeMethods.FindWindow("Progman", null);
-            if (progman == IntPtr.Zero)
-                return;
-
-            var defView = NativeMethods.FindWindowEx(progman, IntPtr.Zero, "SHELLDLL_DefView", null);
-            var insertAfter = defView != IntPtr.Zero ? defView : NativeMethods.HWND_BOTTOM;
-
-            // Force fully opaque so the cover never becomes translucent during the race.
-            NativeMethods.SetLayeredWindowAttributes(_hwnd, 0, 255, NativeMethods.LWA_ALPHA);
-            NativeMethods.SetWindowPos(
-                _hwnd,
-                insertAfter,
-                0, 0, 0, 0,
-                NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE |
-                NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_SHOWWINDOW);
-        }
-
-        public MonitorSession CreateTopMostBridge()
-        {
-            // Clone final frame into a top-level topmost layered window.
-            var host = (DesktopLayer.Host?)null;
-            var bridge = Create(_bounds, (DrawingBitmap)_oldBmp.Clone(), (DrawingBitmap)_newBmp.Clone(), host);
-            // Create() with null host already places topmost; force full radius content.
-            bridge.Present(bridge.MaxRadius);
-            Logger.Info($"Topmost bridge hwnd=0x{bridge.Hwnd.ToInt64():X}");
-            return bridge;
-        }
-
-        public void HideSoft()
+        private void HandlePaint()
         {
             if (_disposed || _hwnd == IntPtr.Zero)
                 return;
 
-            NativeMethods.SetLayeredWindowAttributes(_hwnd, 0, 0, NativeMethods.LWA_ALPHA);
-            NativeMethods.ShowWindow(_hwnd, NativeMethods.SW_HIDE);
+            var hdc = NativeMethods.BeginPaint(_hwnd, out var ps);
+            try
+            {
+                if (hdc != IntPtr.Zero && _memDc != IntPtr.Zero)
+                {
+                    NativeMethods.BitBlt(hdc, 0, 0, Bounds.Width, Bounds.Height, _memDc, 0, 0, NativeMethods.SRCCOPY);
+                }
+            }
+            finally
+            {
+                NativeMethods.EndPaint(_hwnd, ref ps);
+            }
+        }
+
+        public bool Reassert()
+        {
+            if (_disposed || _hwnd == IntPtr.Zero || _host is not { } host)
+                return false;
+
+            return DesktopLayer.Reassert(_hwnd, host);
         }
 
         public void Dispose()
@@ -548,6 +806,7 @@ internal sealed class TransitionController
             {
                 if (_hwnd != IntPtr.Zero)
                 {
+                    ActiveSurfaces.TryRemove(_hwnd, out _);
                     NativeMethods.ShowWindow(_hwnd, NativeMethods.SW_HIDE);
                     NativeMethods.DestroyWindow(_hwnd);
                     _hwnd = IntPtr.Zero;
@@ -564,12 +823,8 @@ internal sealed class TransitionController
             }
             catch (Exception ex)
             {
-                Logger.Error("Session native dispose failed", ex);
+                Logger.Error("Persistent surface native dispose failed", ex);
             }
-
-            _frame.Dispose();
-            _oldBmp.Dispose();
-            _newBmp.Dispose();
         }
     }
 }

@@ -34,7 +34,7 @@ internal sealed class WallpaperLibrary
         var files = new List<string>();
         try
         {
-            if (Directory.Exists(folder))
+            if (!string.IsNullOrWhiteSpace(folder) && Directory.Exists(folder))
             {
                 files.AddRange(Directory.EnumerateFiles(folder)
                     .Where(path => Extensions.Contains(Path.GetExtension(path)))
@@ -94,6 +94,13 @@ internal sealed class WallpaperLibrary
     {
         if (string.IsNullOrWhiteSpace(a) || string.IsNullOrWhiteSpace(b))
             return false;
-        return string.Equals(Path.GetFullPath(a), Path.GetFullPath(b), StringComparison.OrdinalIgnoreCase);
+        try
+        {
+            return string.Equals(Path.GetFullPath(a), Path.GetFullPath(b), StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return string.Equals(a.Trim(), b.Trim(), StringComparison.OrdinalIgnoreCase);
+        }
     }
 }

@@ -23,8 +23,11 @@ internal sealed class WallpaperScheduler : IDisposable
     private readonly FullscreenDetector _fullscreen;
     private readonly TransitionController _transition;
     private readonly DispatcherTimer _timer;
-    private readonly FileSystemWatcher? _watcher;
+    private FileSystemWatcher? _watcher;
+    private string? _watchedFolder;
     private readonly SemaphoreSlim _runGate = new(1, 1);
+    private readonly CancellationTokenSource _shutdownCts = new();
+    private CancellationTokenSource? _activeTransitionCts;
     private DateTime _nextChangeUtc;
     private bool _userPaused;
     private bool _disposed;
@@ -46,33 +49,17 @@ internal sealed class WallpaperScheduler : IDisposable
         _timer.Tick += (_, _) => Tick();
 
         SystemEvents.SessionSwitch += OnSessionSwitch;
+        SystemEvents.SessionEnding += OnSessionEnding;
         SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
 
-        try
-        {
-            if (Directory.Exists(_settings.WallpaperFolder))
-            {
-                _watcher = new FileSystemWatcher(_settings.WallpaperFolder)
-                {
-                    IncludeSubdirectories = false,
-                    EnableRaisingEvents = true,
-                    NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size
-                };
-                _watcher.Created += (_, _) => _library.Refresh();
-                _watcher.Deleted += (_, _) => _library.Refresh();
-                _watcher.Renamed += (_, _) => _library.Refresh();
-            }
-        }
-        catch (Exception ex)
-        {
-            Logger.Error("Could not watch wallpaper folder", ex);
-        }
+        SetupWatcher();
     }
 
     public AppSettings Settings => _settings;
     public WallpaperLibrary Library => _library;
 
     public event Action<SchedulerStatus>? StatusChanged;
+    public event Action<string?, string, int>? AnimationStarted;
 
     public void Start()
     {
@@ -82,11 +69,34 @@ internal sealed class WallpaperScheduler : IDisposable
         ScheduleFromNow();
         _timer.Start();
         PushStatus(_settings.IsPinned ? "Pinned" : "Running");
+        _ = InitializeHostAsync();
+    }
+
+    private async Task InitializeHostAsync()
+    {
+        try
+        {
+            await _transition.InitializeAsync(_settings.LastWallpaperPath, _shutdownCts.Token)
+                .ConfigureAwait(true);
+        }
+        catch (OperationCanceledException)
+        {
+            // Clean shutdown cancellation.
+        }
+        catch (Exception ex)
+        {
+            Logger.Error("Failed to initialize persistent desktop host", ex);
+        }
     }
 
     public void ApplySettings()
     {
         SettingsStore.Save(_settings);
+        if (!WallpaperLibrary.PathsEqual(_watchedFolder, _settings.WallpaperFolder)
+            || (_watcher is null && Directory.Exists(_settings.WallpaperFolder)))
+        {
+            SetupWatcher();
+        }
         _library.Refresh();
         ScheduleFromNow();
         PushStatus("Settings saved");
@@ -120,10 +130,43 @@ internal sealed class WallpaperScheduler : IDisposable
             return;
         _disposed = true;
         _timer.Stop();
+        _shutdownCts.Cancel();
+        _activeTransitionCts?.Cancel();
+        _transition.Dispose();
         _watcher?.Dispose();
+        _watcher = null;
         _runGate.Dispose();
+        _shutdownCts.Dispose();
         SystemEvents.SessionSwitch -= OnSessionSwitch;
+        SystemEvents.SessionEnding -= OnSessionEnding;
         SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
+    }
+
+    private void SetupWatcher()
+    {
+        _watcher?.Dispose();
+        _watcher = null;
+        _watchedFolder = _settings.WallpaperFolder;
+
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(_settings.WallpaperFolder) && Directory.Exists(_settings.WallpaperFolder))
+            {
+                _watcher = new FileSystemWatcher(_settings.WallpaperFolder)
+                {
+                    IncludeSubdirectories = false,
+                    EnableRaisingEvents = true,
+                    NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size
+                };
+                _watcher.Created += (_, _) => _library.Refresh();
+                _watcher.Deleted += (_, _) => _library.Refresh();
+                _watcher.Renamed += (_, _) => _library.Refresh();
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.Error("Could not watch wallpaper folder", ex);
+        }
     }
 
     private void Tick()
@@ -133,26 +176,27 @@ internal sealed class WallpaperScheduler : IDisposable
 
         if (_userPaused)
         {
-            PushStatus("Paused");
+            PushStatus("Paused", fullscreenOverride: false);
             return;
         }
 
         if (_settings.IsPinned)
         {
-            PushStatus("Pinned");
+            PushStatus("Pinned", fullscreenOverride: false);
             return;
         }
 
-        if (_settings.PauseOnFullscreen && _fullscreen.IsFullscreenAppRunning())
+        var fullscreenPaused = _settings.PauseOnFullscreen && _fullscreen.IsFullscreenAppRunning();
+        if (fullscreenPaused)
         {
-            PushStatus("Paused — fullscreen app detected");
+            PushStatus("Paused — fullscreen app detected", fullscreenOverride: true);
             return;
         }
 
         if (DateTime.UtcNow >= _nextChangeUtc)
             _ = ChangeNowAsync(force: false);
         else
-            PushStatus("Running");
+            PushStatus("Running", fullscreenOverride: false);
     }
 
     private async Task ChangeNowAsync(bool force)
@@ -168,7 +212,7 @@ internal sealed class WallpaperScheduler : IDisposable
 
         if (!force && _settings.PauseOnFullscreen && _fullscreen.IsFullscreenAppRunning())
         {
-            PushStatus("Paused — fullscreen app detected");
+            PushStatus("Paused — fullscreen app detected", fullscreenOverride: true);
             return;
         }
 
@@ -204,39 +248,91 @@ internal sealed class WallpaperScheduler : IDisposable
         // Manual selection still respects fullscreen unless forced by user action
         if (!force && _settings.PauseOnFullscreen && _fullscreen.IsFullscreenAppRunning())
         {
-            PushStatus("Paused — fullscreen app detected");
+            PushStatus("Paused — fullscreen app detected", fullscreenOverride: true);
             return;
         }
 
-        if (!await _runGate.WaitAsync(0).ConfigureAwait(true))
-            return;
+        if (force)
+            _activeTransitionCts?.Cancel();
 
+        bool entered = false;
         try
         {
-            PushStatus("Animating wallpaper transition");
+            if (force)
+            {
+                await _runGate.WaitAsync(_shutdownCts.Token).ConfigureAwait(true);
+                entered = true;
+            }
+            else
+            {
+                entered = await _runGate.WaitAsync(0, _shutdownCts.Token).ConfigureAwait(true);
+            }
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException)
+        {
+            return;
+        }
+
+        if (!entered)
+            return;
+
+        CancellationTokenSource? transitionCts = null;
+        try
+        {
+            if (_disposed)
+                return;
+
+            transitionCts = CancellationTokenSource.CreateLinkedTokenSource(_shutdownCts.Token);
+            _activeTransitionCts = transitionCts;
+
+            PushStatus("Animating wallpaper transition", fullscreenOverride: false);
             var oldPath = _settings.LastWallpaperPath;
             if (string.IsNullOrWhiteSpace(oldPath) || !File.Exists(oldPath))
                 oldPath = _wallpaper.GetCurrentWallpaper();
 
-            // TransitionController is intentionally untouched — same PlayAsync entry point.
-            await _transition.PlayAsync(oldPath, next, _settings.AnimationDurationMs, CancellationToken.None)
+            await _transition.PlayAsync(
+                    oldPath,
+                    next,
+                    _settings.AnimationDurationMs,
+                    transitionCts.Token,
+                    onAnimationStart: () => AnimationStarted?.Invoke(oldPath, next, _settings.AnimationDurationMs))
                 .ConfigureAwait(true);
+
+            if (_disposed || transitionCts.IsCancellationRequested)
+                return;
 
             _settings.LastWallpaperPath = next;
             SettingsStore.Save(_settings);
             ScheduleFromNow();
-            PushStatus(_settings.IsPinned ? "Pinned" : "Running");
+            PushStatus(_settings.IsPinned ? "Pinned" : "Running", fullscreenOverride: false);
             Logger.Info("Applied wallpaper: " + next);
+        }
+        catch (OperationCanceledException)
+        {
+            // Clean shutdown or interruption by a newer forced transition.
         }
         catch (Exception ex)
         {
             Logger.Error("Wallpaper change failed", ex);
-            ScheduleFromNow();
-            PushStatus("Last change failed — see log");
+            if (!_disposed && transitionCts is not { IsCancellationRequested: true })
+            {
+                ScheduleFromNow();
+                PushStatus("Last change failed — see log");
+            }
         }
         finally
         {
-            _runGate.Release();
+            if (ReferenceEquals(_activeTransitionCts, transitionCts))
+                _activeTransitionCts = null;
+            transitionCts?.Dispose();
+            try
+            {
+                _runGate.Release();
+            }
+            catch (ObjectDisposedException)
+            {
+                // Disposed during shutdown.
+            }
         }
     }
 
@@ -247,19 +343,54 @@ internal sealed class WallpaperScheduler : IDisposable
 
     private void OnSessionSwitch(object sender, SessionSwitchEventArgs e)
     {
-        if (e.Reason == SessionSwitchReason.SessionUnlock)
-            ScheduleFromNow();
+        if (_disposed)
+            return;
+
+        if (e.Reason == SessionSwitchReason.SessionLock)
+        {
+            _ = _timer.Dispatcher.BeginInvoke(() =>
+            {
+                if (!_disposed)
+                    _transition.FlushPendingSync();
+            });
+        }
+        else if (e.Reason == SessionSwitchReason.SessionUnlock)
+        {
+            _ = _timer.Dispatcher.BeginInvoke(() =>
+            {
+                if (_disposed)
+                    return;
+                ScheduleFromNow();
+                _transition.HandleSessionUnlock();
+            });
+        }
+    }
+
+    private void OnSessionEnding(object sender, SessionEndingEventArgs e)
+    {
+        if (_disposed)
+            return;
+
+        _transition.FlushPendingSync();
     }
 
     private void OnDisplaySettingsChanged(object? sender, EventArgs e)
     {
         Logger.Info("Display settings changed.");
+        if (_disposed)
+            return;
+
+        _ = _timer.Dispatcher.BeginInvoke(() =>
+        {
+            if (!_disposed)
+                _transition.HandleDisplaySettingsChanged();
+        });
     }
 
-    private void PushStatus(string message)
+    private void PushStatus(string message, bool? fullscreenOverride = null)
     {
-        var fullscreen = !_userPaused && !_settings.IsPinned
-            && _settings.PauseOnFullscreen && _fullscreen.IsFullscreenAppRunning();
+        var fullscreen = fullscreenOverride ?? (!_userPaused && !_settings.IsPinned
+            && _settings.PauseOnFullscreen && _fullscreen.IsFullscreenAppRunning());
         StatusChanged?.Invoke(new SchedulerStatus
         {
             Message = message,

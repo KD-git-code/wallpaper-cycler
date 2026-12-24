@@ -10,6 +10,7 @@ namespace WallpaperCycle;
 public partial class App : Application
 {
     private Mutex? _mutex;
+    private bool _ownsMutex;
     private TrayService? _tray;
     private WallpaperScheduler? _scheduler;
     private SettingsWindow? _settingsWindow;
@@ -21,6 +22,7 @@ public partial class App : Application
         FormsApplication.SetCompatibleTextRenderingDefault(false);
 
         _mutex = new Mutex(true, @"Local\WallpaperCycle.SingleInstance", out bool created);
+        _ownsMutex = created;
         if (!created)
         {
             MessageBox.Show(
@@ -105,7 +107,17 @@ public partial class App : Application
     {
         _scheduler?.Dispose();
         _tray?.Dispose();
-        _mutex?.ReleaseMutex();
+        if (_ownsMutex && _mutex is not null)
+        {
+            try
+            {
+                _mutex.ReleaseMutex();
+            }
+            catch (ApplicationException)
+            {
+                // Mutex was not owned by the exiting thread.
+            }
+        }
         _mutex?.Dispose();
         base.OnExit(e);
     }

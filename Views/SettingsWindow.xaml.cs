@@ -1,4 +1,6 @@
+using System.Collections.Concurrent;
 using System.Collections.ObjectModel;
+using System.ComponentModel;
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
@@ -10,19 +12,41 @@ using Forms = System.Windows.Forms;
 
 namespace WallpaperCycle.Views;
 
-internal sealed class WallpaperListItem
+internal sealed class WallpaperListItem : INotifyPropertyChanged
 {
+    private BitmapImage? _thumbnail;
+
     public required string Path { get; init; }
     public required string Name { get; init; }
-    public BitmapImage? Thumbnail { get; init; }
+
+    public BitmapImage? Thumbnail
+    {
+        get => _thumbnail;
+        set
+        {
+            if (ReferenceEquals(_thumbnail, value))
+                return;
+            _thumbnail = value;
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Thumbnail)));
+        }
+    }
+
+    public event PropertyChangedEventHandler? PropertyChanged;
 }
 
 internal partial class SettingsWindow : Window
 {
+    private const int ThumbnailDecodeWidth = 96;
+    private static readonly ConcurrentDictionary<string, (DateTime LastWriteUtc, BitmapImage Thumbnail)> ThumbnailCache =
+        new(StringComparer.OrdinalIgnoreCase);
+
     private readonly WallpaperScheduler _scheduler;
     private bool _suppressChipSync;
     private DateTime _popupClosedUtc;
     private bool _previewAnimating;
+    private bool _isClosed;
+    private string? _displayedPreviewPath;
+    private CancellationTokenSource? _thumbnailLoadCts;
     private readonly ObservableCollection<WallpaperListItem> _listItems = new();
 
     public SettingsWindow(WallpaperScheduler scheduler)
@@ -34,6 +58,7 @@ internal partial class SettingsWindow : Window
         LoadFromSettings();
         RestoreWindowPlacement();
         RefreshCurrentPreview(_scheduler.Settings.LastWallpaperPath);
+        _scheduler.AnimationStarted += OnSchedulerAnimationStarted;
         Closed += OnClosed;
     }
 
@@ -131,7 +156,9 @@ internal partial class SettingsWindow : Window
     private void Save_Click(object sender, RoutedEventArgs e)
     {
         var s = _scheduler.Settings;
-        s.WallpaperFolder = FolderBox.Text.Trim();
+        var folder = FolderBox.Text.Trim();
+        FolderBox.Text = folder;
+        s.WallpaperFolder = folder;
         s.IntervalMinutes = (int)IntervalSlider.Value;
         s.AnimationDurationMs = (int)DurationSlider.Value;
         s.PauseOnFullscreen = FullscreenBox.IsChecked == true;
@@ -151,7 +178,8 @@ internal partial class SettingsWindow : Window
         }
         finally
         {
-            ChangeNowButton.IsEnabled = true;
+            if (!_isClosed)
+                ChangeNowButton.IsEnabled = true;
         }
     }
 
@@ -164,11 +192,30 @@ internal partial class SettingsWindow : Window
 
     private void UpdatePinUi(bool pinned)
     {
-        if (PinButtonLabel is null) return;
+        if (PinButtonLabel is null || PinButton is null) return;
         PinButtonLabel.Text = pinned ? "Unpin" : "Pin";
         PinButton.ToolTip = pinned
             ? "Unpin — resume auto-rotation"
             : "Pin this wallpaper (stops auto-rotation)";
+
+        if (pinned)
+        {
+            var accent = (System.Windows.Media.Brush)FindResource("AccentBrush");
+            PinButton.Background = (System.Windows.Media.Brush)FindResource("ChipSelectedBg");
+            PinButton.BorderBrush = accent;
+            PinButton.BorderThickness = new Thickness(1);
+            PinButton.Foreground = accent;
+            PinButtonLabel.Foreground = accent;
+        }
+        else
+        {
+            var text = (System.Windows.Media.Brush)FindResource("TextBrush");
+            PinButton.Background = (System.Windows.Media.Brush)FindResource("ButtonBrush");
+            PinButton.BorderBrush = System.Windows.Media.Brushes.Transparent;
+            PinButton.BorderThickness = new Thickness(0);
+            PinButton.Foreground = text;
+            PinButtonLabel.Foreground = text;
+        }
     }
 
     private void Selector_Click(object sender, RoutedEventArgs e)
@@ -184,8 +231,9 @@ internal partial class SettingsWindow : Window
         if ((DateTime.UtcNow - _popupClosedUtc).TotalMilliseconds < 200)
             return;
 
-        RebuildWallpaperList();
+        var pending = RebuildWallpaperList();
         SelectorPopup.IsOpen = true;
+        StartThumbnailLoading(pending);
     }
 
     private void SelectorPopup_Closed(object? sender, EventArgs e)
@@ -207,46 +255,162 @@ internal partial class SettingsWindow : Window
         SelectorButton.IsEnabled = false;
         try
         {
-            var oldPath = _scheduler.Settings.LastWallpaperPath;
-            var duration = _scheduler.Settings.AnimationDurationMs;
-            var preview = PlayPreviewIrisAsync(oldPath, path, duration);
-            var desktop = _scheduler.ChangeToAsync(path);
-            await Task.WhenAll(preview, desktop);
+            await _scheduler.ChangeToAsync(path);
         }
         finally
         {
-            ChangeNowButton.IsEnabled = true;
-            SelectorButton.IsEnabled = true;
+            if (!_isClosed)
+            {
+                ChangeNowButton.IsEnabled = true;
+                SelectorButton.IsEnabled = true;
+            }
         }
     }
 
-    private void RebuildWallpaperList()
+    private List<WallpaperListItem> RebuildWallpaperList()
     {
-        _listItems.Clear();
-        foreach (var path in _scheduler.Library.GetAll())
+        CancelThumbnailLoading();
+
+        var paths = _scheduler.Library.GetAll();
+        var listChanged = paths.Count != _listItems.Count;
+        if (!listChanged)
         {
-            _listItems.Add(new WallpaperListItem
+            for (var i = 0; i < paths.Count; i++)
             {
-                Path = path,
-                Name = Path.GetFileName(path),
-                Thumbnail = TryLoadThumbnail(path, 96)
-            });
+                if (!WallpaperLibrary.PathsEqual(paths[i], _listItems[i].Path))
+                {
+                    listChanged = true;
+                    break;
+                }
+            }
+        }
+
+        if (listChanged)
+        {
+            _listItems.Clear();
+            foreach (var path in paths)
+            {
+                ThumbnailCache.TryGetValue(path, out var cached);
+                _listItems.Add(new WallpaperListItem
+                {
+                    Path = path,
+                    Name = Path.GetFileName(path),
+                    Thumbnail = cached.Thumbnail
+                });
+            }
+        }
+
+        var pending = new List<WallpaperListItem>();
+        foreach (var item in _listItems)
+        {
+            if (item.Thumbnail is null)
+                pending.Add(item);
+        }
+        return pending;
+    }
+
+    private void StartThumbnailLoading(List<WallpaperListItem> pending)
+    {
+        if (pending.Count == 0 || _isClosed)
+            return;
+
+        var cts = new CancellationTokenSource();
+        _thumbnailLoadCts = cts;
+        var ct = cts.Token;
+
+        _ = Task.Run(() =>
+        {
+            var options = new ParallelOptions
+            {
+                CancellationToken = ct,
+                MaxDegreeOfParallelism = Math.Max(2, Environment.ProcessorCount / 2)
+            };
+
+            try
+            {
+                Parallel.ForEach(pending, options, item =>
+                {
+                    if (ct.IsCancellationRequested)
+                        return;
+
+                    var bmp = GetOrLoadThumbnail(item.Path, ThumbnailDecodeWidth);
+                    if (bmp is null || ct.IsCancellationRequested)
+                        return;
+
+                    Dispatcher.BeginInvoke(() =>
+                    {
+                        if (ct.IsCancellationRequested || _isClosed)
+                            return;
+                        item.Thumbnail = bmp;
+                    });
+                });
+            }
+            catch (OperationCanceledException)
+            {
+                // Expected when rebuilding the list or closing the window.
+            }
+        }, ct);
+    }
+
+    private void CancelThumbnailLoading()
+    {
+        var cts = _thumbnailLoadCts;
+        _thumbnailLoadCts = null;
+        if (cts is null)
+            return;
+
+        try { cts.Cancel(); }
+        catch { /* ignore */ }
+        cts.Dispose();
+    }
+
+    private static BitmapImage? GetOrLoadThumbnail(string path, int decodeWidth)
+    {
+        try
+        {
+            var lastWriteUtc = File.GetLastWriteTimeUtc(path);
+            if (ThumbnailCache.TryGetValue(path, out var cached) && cached.LastWriteUtc == lastWriteUtc)
+                return cached.Thumbnail;
+
+            var bmp = TryLoadThumbnail(path, decodeWidth);
+            if (bmp is not null)
+                ThumbnailCache[path] = (lastWriteUtc, bmp);
+            return bmp;
+        }
+        catch
+        {
+            return null;
         }
     }
 
     private void RefreshCurrentPreview(string? path)
     {
-        if (_previewAnimating)
+        if (_isClosed || _previewAnimating)
             return;
         if (CurrentNameText is null || PreviewImage is null || PreviewPlaceholder is null)
             return;
 
+        if (!string.IsNullOrWhiteSpace(path)
+            && WallpaperLibrary.PathsEqual(path, _displayedPreviewPath)
+            && PreviewImage.Source is not null)
+        {
+            return;
+        }
+
         if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
         {
+            _displayedPreviewPath = null;
             CurrentNameText.Text = "No wallpaper selected";
+            PreviewImage.Clip = null;
             PreviewImage.Source = null;
             PreviewImage.Visibility = Visibility.Collapsed;
+            PreviewPlaceholder.Text = "No wallpaper";
             PreviewPlaceholder.Visibility = Visibility.Visible;
+            if (PreviewImageOld is not null)
+            {
+                PreviewImageOld.Source = null;
+                PreviewImageOld.Visibility = Visibility.Collapsed;
+            }
             return;
         }
 
@@ -254,6 +418,8 @@ internal partial class SettingsWindow : Window
         var bmp = TryLoadThumbnail(path, 480);
         if (bmp is null)
         {
+            _displayedPreviewPath = null;
+            PreviewImage.Clip = null;
             PreviewImage.Source = null;
             PreviewImage.Visibility = Visibility.Collapsed;
             PreviewPlaceholder.Text = "Preview unavailable";
@@ -261,6 +427,7 @@ internal partial class SettingsWindow : Window
             return;
         }
 
+        _displayedPreviewPath = path;
         PreviewImage.Clip = null;
         PreviewImage.Source = bmp;
         PreviewImage.Visibility = Visibility.Visible;
@@ -273,32 +440,33 @@ internal partial class SettingsWindow : Window
     }
 
 
+    private void OnSchedulerAnimationStarted(string? oldPath, string newPath, int durationMs)
+    {
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (_isClosed) return;
+            _ = PlayPreviewIrisAsync(oldPath, newPath, durationMs);
+        });
+    }
+
     /// <summary>
     /// Cosmetic iris only — mirrors desktop duration/easing, does not touch TransitionController.
     /// </summary>
     private async Task PlayPreviewIrisAsync(string? oldPath, string newPath, int durationMs)
     {
-        if (PreviewImage is null || PreviewFrame is null)
+        if (_isClosed || PreviewImage is null || PreviewFrame is null)
             return;
 
         _previewAnimating = true;
+        var displayedNew = false;
         try
         {
             var newBmp = TryLoadThumbnail(newPath, 480);
-            if (newBmp is null)
+            if (newBmp is null || _isClosed)
                 return;
 
             var oldBmp = PreviewImage.Source as BitmapSource
                          ?? (string.IsNullOrWhiteSpace(oldPath) ? null : TryLoadThumbnail(oldPath, 480));
-
-            PreviewFrame.UpdateLayout();
-            var w = PreviewFrame.ActualWidth;
-            var h = PreviewFrame.ActualHeight;
-            if (w < 1 || h < 1)
-            {
-                w = 400;
-                h = 180;
-            }
 
             if (PreviewImageOld is not null)
             {
@@ -307,9 +475,19 @@ internal partial class SettingsWindow : Window
             }
 
             PreviewImage.Source = newBmp;
+            displayedNew = true;
             PreviewImage.Visibility = Visibility.Visible;
             if (PreviewPlaceholder is not null)
                 PreviewPlaceholder.Visibility = Visibility.Collapsed;
+
+            PreviewFrame.UpdateLayout();
+            var w = PreviewImage.ActualWidth >= 1 ? PreviewImage.ActualWidth : PreviewFrame.ActualWidth;
+            var h = PreviewImage.ActualHeight >= 1 ? PreviewImage.ActualHeight : PreviewFrame.ActualHeight;
+            if (w < 1 || h < 1)
+            {
+                w = 400;
+                h = 180;
+            }
 
             var center = new System.Windows.Point(w / 2.0, h / 2.0);
             var maxRadius = Math.Sqrt((w / 2.0) * (w / 2.0) + (h / 2.0) * (h / 2.0));
@@ -330,14 +508,8 @@ internal partial class SettingsWindow : Window
 
             await tcs.Task.ConfigureAwait(true);
 
-            PreviewImage.Clip = null;
-            if (PreviewImageOld is not null)
-            {
-                PreviewImageOld.Source = null;
-                PreviewImageOld.Visibility = Visibility.Collapsed;
-            }
-            if (CurrentNameText is not null)
-                CurrentNameText.Text = Path.GetFileName(newPath);
+            if (_isClosed)
+                return;
         }
         catch
         {
@@ -346,7 +518,25 @@ internal partial class SettingsWindow : Window
         finally
         {
             _previewAnimating = false;
-            RefreshCurrentPreview(newPath);
+            if (!_isClosed)
+            {
+                if (displayedNew)
+                {
+                    PreviewImage.Clip = null;
+                    if (PreviewImageOld is not null)
+                    {
+                        PreviewImageOld.Source = null;
+                        PreviewImageOld.Visibility = Visibility.Collapsed;
+                    }
+                    _displayedPreviewPath = newPath;
+                    if (CurrentNameText is not null)
+                        CurrentNameText.Text = Path.GetFileName(newPath);
+                }
+                else
+                {
+                    RefreshCurrentPreview(newPath);
+                }
+            }
         }
     }
 
@@ -386,6 +576,10 @@ internal partial class SettingsWindow : Window
 
     private void OnClosed(object? sender, EventArgs e)
     {
+        _isClosed = true;
+        CancelThumbnailLoading();
+        _scheduler.AnimationStarted -= OnSchedulerAnimationStarted;
+        SelectorPopup.IsOpen = false;
         PersistWindowPlacement(_scheduler.Settings);
         SettingsStore.Save(_scheduler.Settings);
     }

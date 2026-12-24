@@ -14,5 +14,15 @@
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <ForceDesignerDpiUnaware>true</ForceDesignerDpiUnaware>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove="WallpaperCycle.Tests\**" />
+    <EmbeddedResource Remove="WallpaperCycle.Tests\**" />
+    <None Remove="WallpaperCycle.Tests\**" />
+    <Page Remove="WallpaperCycle.Tests\**" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="WallpaperCycle.Tests" />
+  </ItemGroup>
 </Project>

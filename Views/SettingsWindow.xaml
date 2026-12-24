@@ -296,11 +296,11 @@
                                  FontSize="12"/>
                       <!-- Old frame (under iris) -->
                       <Image x:Name="PreviewImageOld"
-                             Stretch="Uniform"
+                             Stretch="UniformToFill"
                              Visibility="Collapsed"/>
                       <!-- New frame (clipped by expanding iris) -->
                       <Image x:Name="PreviewImage"
-                             Stretch="Uniform"
+                             Stretch="UniformToFill"
                              Visibility="Collapsed"/>
                       <!-- Selector trigger (top-right) -->
                       <Button x:Name="SelectorButton"
@@ -340,56 +340,73 @@
                           Padding="6"
                           Width="{Binding ElementName=PreviewFrame, Path=ActualWidth}"
                           MaxHeight="280">
-                    <ScrollViewer VerticalScrollBarVisibility="Auto"
-                                  HorizontalScrollBarVisibility="Disabled">
-                      <ItemsControl x:Name="WallpaperList">
-                        <ItemsControl.ItemTemplate>
-                          <DataTemplate>
-                            <Button Click="WallpaperItem_Click"
-                                    Tag="{Binding Path}"
-                                    Background="Transparent"
-                                    HorizontalContentAlignment="Stretch"
-                                    Padding="6"
-                                    Margin="0,1">
-                              <Button.Template>
-                                <ControlTemplate TargetType="Button">
-                                  <Border x:Name="bd"
-                                          Background="{TemplateBinding Background}"
-                                          CornerRadius="6"
-                                          Padding="{TemplateBinding Padding}">
-                                    <ContentPresenter/>
-                                  </Border>
-                                  <ControlTemplate.Triggers>
-                                    <Trigger Property="IsMouseOver"
-                                             Value="True">
-                                      <Setter TargetName="bd"
-                                              Property="Background"
-                                              Value="#FF333333"/>
-                                    </Trigger>
-                                  </ControlTemplate.Triggers>
-                                </ControlTemplate>
-                              </Button.Template>
-                              <DockPanel>
-                                <Border DockPanel.Dock="Left"
-                                        Width="56"
-                                        Height="36"
-                                        CornerRadius="4"
-                                        Background="#FF161616"
-                                        ClipToBounds="True"
-                                        Margin="0,0,10,0">
-                                  <Image Source="{Binding Thumbnail}"
-                                         Stretch="UniformToFill"/>
+                    <ItemsControl x:Name="WallpaperList"
+                                  VirtualizingPanel.IsVirtualizing="True"
+                                  VirtualizingPanel.VirtualizationMode="Recycling"
+                                  ScrollViewer.CanContentScroll="True"
+                                  ScrollViewer.VerticalScrollBarVisibility="Auto"
+                                  ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                      <ItemsControl.ItemsPanel>
+                        <ItemsPanelTemplate>
+                          <VirtualizingStackPanel/>
+                        </ItemsPanelTemplate>
+                      </ItemsControl.ItemsPanel>
+                      <ItemsControl.Template>
+                        <ControlTemplate TargetType="ItemsControl">
+                          <ScrollViewer CanContentScroll="{TemplateBinding ScrollViewer.CanContentScroll}"
+                                        VerticalScrollBarVisibility="{TemplateBinding ScrollViewer.VerticalScrollBarVisibility}"
+                                        HorizontalScrollBarVisibility="{TemplateBinding ScrollViewer.HorizontalScrollBarVisibility}"
+                                        Focusable="False">
+                            <ItemsPresenter/>
+                          </ScrollViewer>
+                        </ControlTemplate>
+                      </ItemsControl.Template>
+                      <ItemsControl.ItemTemplate>
+                        <DataTemplate>
+                          <Button Click="WallpaperItem_Click"
+                                  Tag="{Binding Path}"
+                                  Background="Transparent"
+                                  HorizontalContentAlignment="Stretch"
+                                  Padding="6"
+                                  Margin="0,1">
+                            <Button.Template>
+                              <ControlTemplate TargetType="Button">
+                                <Border x:Name="bd"
+                                        Background="{TemplateBinding Background}"
+                                        CornerRadius="6"
+                                        Padding="{TemplateBinding Padding}">
+                                  <ContentPresenter/>
                                 </Border>
-                                <TextBlock Text="{Binding Name}"
-                                           VerticalAlignment="Center"
-                                           TextTrimming="CharacterEllipsis"
-                                           FontSize="12"/>
-                              </DockPanel>
-                            </Button>
-                          </DataTemplate>
-                        </ItemsControl.ItemTemplate>
-                      </ItemsControl>
-                    </ScrollViewer>
+                                <ControlTemplate.Triggers>
+                                  <Trigger Property="IsMouseOver"
+                                           Value="True">
+                                    <Setter TargetName="bd"
+                                            Property="Background"
+                                            Value="#FF333333"/>
+                                  </Trigger>
+                                </ControlTemplate.Triggers>
+                              </ControlTemplate>
+                            </Button.Template>
+                            <DockPanel>
+                              <Border DockPanel.Dock="Left"
+                                      Width="56"
+                                      Height="36"
+                                      CornerRadius="4"
+                                      Background="#FF161616"
+                                      ClipToBounds="True"
+                                      Margin="0,0,10,0">
+                                <Image Source="{Binding Thumbnail}"
+                                       Stretch="UniformToFill"/>
+                              </Border>
+                              <TextBlock Text="{Binding Name}"
+                                         VerticalAlignment="Center"
+                                         TextTrimming="CharacterEllipsis"
+                                         FontSize="12"/>
+                            </DockPanel>
+                          </Button>
+                        </DataTemplate>
+                      </ItemsControl.ItemTemplate>
+                    </ItemsControl>
                   </Border>
                 </Popup>
               </StackPanel>
@@ -470,7 +487,7 @@
                           IsSnapToTickEnabled="True"
                           ValueChanged="Duration_Changed"/>
                 </DockPanel>
-                <TextBlock Text="The iris wipe is locked to 60 fps and expands from the center of each monitor."
+                <TextBlock Text="VSync-paced iris wipe expands smoothly from the center of each monitor."
                            Foreground="{StaticResource MutedBrush}"
                            FontSize="12"
                            TextWrapping="Wrap"

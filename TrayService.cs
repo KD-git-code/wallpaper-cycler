@@ -9,6 +9,7 @@ namespace WallpaperCycle;
 internal sealed class TrayService : IDisposable
 {
     private readonly Forms.NotifyIcon _icon;
+    private readonly Forms.ContextMenuStrip _menu;
     private readonly Forms.ToolStripMenuItem _pauseItem;
     private readonly Forms.ToolStripMenuItem _pinItem;
     private readonly Icon _ownedIcon;
@@ -34,20 +35,20 @@ internal sealed class TrayService : IDisposable
             PinToggled?.Invoke(pinned);
         };
 
-        var menu = new Forms.ContextMenuStrip();
-        menu.Items.Add("Open settings", null, (_, _) => OpenSettingsRequested?.Invoke());
-        menu.Items.Add("Change wallpaper now", null, (_, _) => NextRequested?.Invoke());
-        menu.Items.Add(_pauseItem);
-        menu.Items.Add(_pinItem);
-        menu.Items.Add(new Forms.ToolStripSeparator());
-        menu.Items.Add("Exit", null, (_, _) => ExitRequested?.Invoke());
+        _menu = new Forms.ContextMenuStrip();
+        _menu.Items.Add("Open settings", null, (_, _) => OpenSettingsRequested?.Invoke());
+        _menu.Items.Add("Change wallpaper now", null, (_, _) => NextRequested?.Invoke());
+        _menu.Items.Add(_pauseItem);
+        _menu.Items.Add(_pinItem);
+        _menu.Items.Add(new Forms.ToolStripSeparator());
+        _menu.Items.Add("Exit", null, (_, _) => ExitRequested?.Invoke());
 
         _icon = new Forms.NotifyIcon
         {
             Icon = _ownedIcon,
             Visible = true,
             Text = "WallpaperCycle",
-            ContextMenuStrip = menu
+            ContextMenuStrip = _menu
         };
         _icon.DoubleClick += (_, _) => OpenSettingsRequested?.Invoke();
     }
@@ -60,6 +61,9 @@ internal sealed class TrayService : IDisposable
 
     public void UpdateStatus(SchedulerStatus status)
     {
+        _pauseItem.Checked = status.UserPaused;
+        _pauseItem.Text = status.UserPaused ? "Resume" : "Pause";
+
         _pinItem.Checked = status.IsPinned;
         _pinItem.Text = status.IsPinned ? "Unpin wallpaper" : "Pin current wallpaper";
 
@@ -76,6 +80,7 @@ internal sealed class TrayService : IDisposable
     {
         _icon.Visible = false;
         _icon.Dispose();
+        _menu.Dispose();
         _ownedIcon.Dispose();
     }
 

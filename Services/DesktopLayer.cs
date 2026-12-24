@@ -102,6 +102,34 @@ internal static class DesktopLayer
         Logger.Info($"Attach hwnd=0x{hwnd.ToInt64():X} parent=0x{host.Parent.ToInt64():X} pos=({x},{y}) size={monitorBounds.Width}x{monitorBounds.Height} (LWA mode)");
     }
 
+    public static bool Reassert(IntPtr hwnd, Host host)
+    {
+        if (hwnd == IntPtr.Zero || !NativeMethods.IsWindow(hwnd) || !NativeMethods.IsWindow(host.Parent))
+            return false;
+
+        var insertAfter = host.InsertAfter;
+        if (insertAfter == IntPtr.Zero)
+            return false;
+
+        // Re-resolve direct child SHELLDLL_DefView on host.Parent in case Explorer refreshed it.
+        var defView = NativeMethods.FindWindowEx(host.Parent, IntPtr.Zero, "SHELLDLL_DefView", null);
+        if (defView != IntPtr.Zero)
+            insertAfter = defView;
+
+        // Fast path: if we are already immediately behind SHELLDLL_DefView, do nothing
+        // so we never trigger unnecessary DWM invalidations.
+        if (NativeMethods.GetWindow(hwnd, NativeMethods.GW_HWNDPREV) == insertAfter)
+            return false;
+
+        NativeMethods.SetWindowPos(
+            hwnd,
+            insertAfter,
+            0, 0, 0, 0,
+            NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE |
+            NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_SHOWWINDOW);
+        return true;
+    }
+
     private static IntPtr FindDefView(IntPtr progman)
     {
         var defView = NativeMethods.FindWindowEx(progman, IntPtr.Zero, "SHELLDLL_DefView", null);

@@ -63,11 +63,21 @@ internal static class SettingsStore
     {
         Normalize(settings);
         Directory.CreateDirectory(DirectoryPath);
-        File.WriteAllText(FilePath, JsonSerializer.Serialize(settings, JsonOptions));
-        StartupRegistration.Apply(settings.StartWithWindows);
+        var tempPath = FilePath + ".tmp";
+        File.WriteAllText(tempPath, JsonSerializer.Serialize(settings, JsonOptions));
+        File.Move(tempPath, FilePath, overwrite: true);
+
+        try
+        {
+            StartupRegistration.Apply(settings.StartWithWindows);
+        }
+        catch (Exception ex)
+        {
+            Logger.Error("Failed to update startup registration", ex);
+        }
     }
 
-    private static void Normalize(AppSettings settings)
+    internal static void Normalize(AppSettings settings)
     {
         if (string.IsNullOrWhiteSpace(settings.WallpaperFolder))
             settings.WallpaperFolder = @"C:\Wallpapers";

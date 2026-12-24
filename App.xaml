@@ -88,6 +88,8 @@
           Value="{StaticResource ButtonBrush}"/>
       <Setter Property="Foreground"
           Value="{StaticResource TextBrush}"/>
+      <Setter Property="BorderBrush"
+          Value="Transparent"/>
       <Setter Property="BorderThickness"
           Value="0"/>
       <Setter Property="Padding"
@@ -103,6 +105,8 @@
           <ControlTemplate TargetType="Button">
             <Border x:Name="bd"
                     Background="{TemplateBinding Background}"
+                    BorderBrush="{TemplateBinding BorderBrush}"
+                    BorderThickness="{TemplateBinding BorderThickness}"
                     CornerRadius="6"
                     Padding="{TemplateBinding Padding}">
               <ContentPresenter HorizontalAlignment="Center"
@@ -487,6 +491,39 @@
                     Value="White"/>
               </Trigger>
             </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <!-- Dark opaque ToolTip (avoids alpha/border glitches on AllowsTransparency windows) -->
+    <Style TargetType="ToolTip">
+      <Setter Property="Background"
+          Value="#FF2A2A2A"/>
+      <Setter Property="Foreground"
+          Value="{StaticResource TextBrush}"/>
+      <Setter Property="BorderBrush"
+          Value="#FF454545"/>
+      <Setter Property="BorderThickness"
+          Value="1"/>
+      <Setter Property="Padding"
+          Value="8,5"/>
+      <Setter Property="FontFamily"
+          Value="Segoe UI"/>
+      <Setter Property="FontSize"
+          Value="12"/>
+      <Setter Property="HasDropShadow"
+          Value="False"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ToolTip">
+            <Border Background="{TemplateBinding Background}"
+                    BorderBrush="{TemplateBinding BorderBrush}"
+                    BorderThickness="{TemplateBinding BorderThickness}"
+                    CornerRadius="6"
+                    Padding="{TemplateBinding Padding}">
+              <ContentPresenter/>
+            </Border>
           </ControlTemplate>
         </Setter.Value>
       </Setter>
