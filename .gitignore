@@ -3,4 +3,7 @@ obj/
 .vs/
 *.user
 publish/
+installer/publish/
+installer/output/
+*.bak
 *.log

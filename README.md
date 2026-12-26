@@ -2,6 +2,14 @@
 
 A lightweight Windows wallpaper manager inspired by riced Linux wallpaper daemons (`swww`, `hyprpaper`), featuring a smooth, VSync-paced circular reveal animation behind desktop icons and widgets.
 
+## Installation
+
+Download **`WallpaperCycle-Setup-1.0.0.exe`** from [GitHub Releases](https://github.com/KD-git-code/wallpaper-cycler/releases).
+
+- Self-contained (no .NET runtime required)
+- Update-compatible (re-run newer installers to upgrade in place)
+- Gracefully handles running instances during install/update
+
 ## Features
 
 - **Persistent Desktop Host (Zero Flicker)**: Docks a lightweight layered child surface behind `SHELLDLL_DefView` (supporting both Windows 11 raised desktop and classic `WorkerW` layouts) with `WM_PAINT`/`WM_ERASEBKGND` backing and a `SetWinEventHook` z-order guard. Idle CPU/GPU usage is 0%, and Explorer's native wallpaper crossfade never flashes over your desktop.
@@ -30,6 +38,12 @@ dotnet build WallpaperCycle.csproj -c Release
 
 # Optional: trigger an immediate wallpaper transition on launch
 .\bin\Release\net8.0-windows\WallpaperCycle.exe --now
+```
+
+## Building the Installer
+
+```powershell
+.\installer\build-installer.ps1
 ```
 
 ## Running Tests

@@ -42,8 +42,6 @@ internal static class NativeMethods
     public const int DIB_RGB_COLORS = 0;
 
     public static readonly IntPtr HWND_BOTTOM = new(1);
-    public static readonly IntPtr HWND_TOPMOST = new(-1);
-    public static readonly IntPtr HWND_TOP = new(0);
 
     public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
@@ -128,11 +126,9 @@ internal static class NativeMethods
     public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
 
     public const int SW_HIDE = 0;
-    public const int SW_SHOW = 5;
     public const uint GW_HWNDPREV = 3;
 
     public const uint EVENT_OBJECT_CREATE = 0x8000;
-    public const uint EVENT_OBJECT_SHOW = 0x8002;
     public const uint EVENT_OBJECT_REORDER = 0x8004;
     public const uint WINEVENT_OUTOFCONTEXT = 0x0000;
 
@@ -194,20 +190,8 @@ internal static class NativeMethods
     [DllImport("shell32.dll")]
     public static extern int SHQueryUserNotificationState(out QueryUserNotificationState pquns);
 
-    [DllImport("user32.dll")]
-    public static extern uint GetDpiForWindow(IntPtr hwnd);
-
     [DllImport("user32.dll", SetLastError = true)]
     public static extern bool DestroyIcon(IntPtr hIcon);
-
-    [DllImport("user32.dll")]
-    public static extern bool InvalidateRect(IntPtr hWnd, IntPtr lpRect, bool bErase);
-
-    [DllImport("user32.dll")]
-    public static extern bool UpdateWindow(IntPtr hWnd);
-
-    [DllImport("user32.dll")]
-    public static extern bool RedrawWindow(IntPtr hWnd, IntPtr lprcUpdate, IntPtr hrgnUpdate, uint flags);
 
     [DllImport("user32.dll")]
     public static extern IntPtr GetDC(IntPtr hWnd);
@@ -234,22 +218,7 @@ internal static class NativeMethods
     public static extern bool BitBlt(IntPtr hdcDest, int nXDest, int nYDest, int nWidth, int nHeight,
         IntPtr hdcSrc, int nXSrc, int nYSrc, uint dwRop);
 
-    [DllImport("gdi32.dll")]
-    public static extern int StretchDIBits(IntPtr hdc, int xDest, int yDest, int DestWidth, int DestHeight,
-        int xSrc, int ySrc, int SrcWidth, int SrcHeight, IntPtr lpBits, ref BITMAPINFO lpbmi, uint iUsage, uint rop);
-
-    [DllImport("gdi32.dll")]
-    public static extern int SetDIBitsToDevice(IntPtr hdc, int xDest, int yDest, uint w, uint h,
-        int xSrc, int ySrc, uint StartScan, uint cLines, IntPtr lpvBits, ref BITMAPINFO lpbmi, uint fuColorUse);
-
     public const uint SRCCOPY = 0x00CC0020;
-
-    public const uint SPI_SETDESKWALLPAPER = 0x0014;
-    public const uint SPIF_UPDATEINIFILE = 0x01;
-    public const uint SPIF_SENDWININICHANGE = 0x02;
-
-    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    public static extern bool SystemParametersInfo(uint uiAction, uint uiParam, string pvParam, uint fWinIni);
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
     public static extern IntPtr GetModuleHandle(string? lpModuleName);
@@ -261,11 +230,6 @@ internal static class NativeMethods
     public static extern IntPtr DefWindowProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
 
     public delegate IntPtr WndProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
-
-    public const uint RDW_INVALIDATE = 0x0001;
-    public const uint RDW_UPDATENOW = 0x0100;
-    public const uint RDW_ALLCHILDREN = 0x0080;
-    public const uint RDW_FRAME = 0x0400;
 
     public const uint MONITOR_DEFAULTTONEAREST = 2;
 
