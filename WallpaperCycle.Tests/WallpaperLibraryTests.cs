@@ -135,4 +135,86 @@ public sealed class WallpaperLibraryTests : IDisposable
         Assert.True(WallpaperLibrary.PathsEqual(badA, badB));
         Assert.False(WallpaperLibrary.PathsEqual(badA, "C:\\other|path.png"));
     }
+
+    [Fact]
+    public void PickNext_ShuffleBag_VisitsAllFiveDistinctBeforeRefillAndNeverRepeatsAcrossBoundary()
+    {
+        for (var i = 1; i <= 5; i++)
+            CreateDummyFile($"0{i}.png");
+
+        var library = new WallpaperLibrary(new AppSettings { WallpaperFolder = _tempDir, Shuffle = true });
+
+        var firstPass = new List<string>();
+        string? current = null;
+        for (var i = 0; i < 5; i++)
+        {
+            var next = library.PickNext(current);
+            Assert.NotNull(next);
+            firstPass.Add(next!);
+            current = next;
+        }
+
+        Assert.Equal(5, firstPass.Distinct(StringComparer.OrdinalIgnoreCase).Count());
+
+        var sixth = library.PickNext(current);
+        Assert.NotNull(sixth);
+        Assert.False(WallpaperLibrary.PathsEqual(current, sixth));
+    }
+
+    [Fact]
+    public void History_RecordShownAndPickPrevious_StepsBackInReverseOrder()
+    {
+        var a = CreateDummyFile("a.png");
+        var b = CreateDummyFile("b.png");
+        var c = CreateDummyFile("c.png");
+
+        var library = new WallpaperLibrary(new AppSettings { WallpaperFolder = _tempDir });
+        library.RecordShown(a);
+        library.RecordShown(b);
+        library.RecordShown(c);
+
+        Assert.Equal(b, library.PickPrevious(c));
+        Assert.Equal(a, library.PickPrevious(b));
+        Assert.Null(library.PickPrevious(a));
+    }
+
+    [Fact]
+    public void ActiveBucketName_RestrictsGetAllAndPickNextWhileGetAllInFolderReturnsAll()
+    {
+        var a = CreateDummyFile("a.png");
+        var b = CreateDummyFile("b.png");
+        var c = CreateDummyFile("c.png");
+        var d = CreateDummyFile("d.png");
+
+        var settings = new AppSettings
+        {
+            WallpaperFolder = _tempDir,
+            Shuffle = false,
+            Buckets =
+            [
+                new WallpaperBucket
+                {
+                    Name = "Night",
+                    Paths = [b, d]
+                }
+            ],
+            ActiveBucketName = "night"
+        };
+
+        var library = new WallpaperLibrary(settings);
+
+        var active = library.GetAll();
+        Assert.Equal(2, active.Count);
+        Assert.Contains(b, active);
+        Assert.Contains(d, active);
+        Assert.DoesNotContain(a, active);
+        Assert.DoesNotContain(c, active);
+
+        var allInFolder = library.GetAllInFolder();
+        Assert.Equal(4, allInFolder.Count);
+
+        Assert.Equal(b, library.PickNext(null));
+        Assert.Equal(d, library.PickNext(b));
+        Assert.Equal(b, library.PickNext(d));
+    }
 }

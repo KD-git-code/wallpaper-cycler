@@ -14,6 +14,18 @@ internal sealed class AppSettings
     public string? LastWallpaperPath { get; set; }
     public bool IsPinned { get; set; }
 
+    // v1.1 settings
+    public TransitionType TransitionType { get; set; } = TransitionType.Grow;
+    public TransitionOrigin TransitionOrigin { get; set; } = TransitionOrigin.Center;
+    public double WipeAngleDegrees { get; set; } = 30.0;
+    public bool IndependentMonitors { get; set; } = false;
+    public Dictionary<string, string> LastMonitorWallpapers { get; set; } = new();
+    public List<WallpaperBucket> Buckets { get; set; } = new();
+    public string? ActiveBucketName { get; set; }
+    public bool PauseOnBattery { get; set; } = false;
+    public bool GlobalHotkeysEnabled { get; set; } = true;
+    public GalleryStyle GalleryStyle { get; set; } = GalleryStyle.Slideshow;
+
     // Window placement (settings window)
     public double? WindowLeft { get; set; }
     public double? WindowTop { get; set; }
@@ -82,6 +94,11 @@ internal static class SettingsStore
         if (string.IsNullOrWhiteSpace(settings.WallpaperFolder))
             settings.WallpaperFolder = @"C:\Wallpapers";
         settings.IntervalMinutes = Math.Clamp(settings.IntervalMinutes, 1, 180);
-        settings.AnimationDurationMs = Math.Clamp(settings.AnimationDurationMs, 250, 2500);
+        settings.AnimationDurationMs = Math.Clamp(settings.AnimationDurationMs, 250, 4000);
+        settings.WipeAngleDegrees = double.IsFinite(settings.WipeAngleDegrees)
+            ? Math.Clamp(settings.WipeAngleDegrees, 0.0, 360.0)
+            : 30.0;
+        settings.Buckets ??= new();
+        settings.LastMonitorWallpapers ??= new();
     }
 }

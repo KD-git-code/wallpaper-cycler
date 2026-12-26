@@ -10,7 +10,7 @@
     <AssemblyName>WallpaperCycle</AssemblyName>
     <RootNamespace>WallpaperCycle</RootNamespace>
     <Product>WallpaperCycle</Product>
-    <Version>1.0.0</Version>
+    <Version>1.1.0</Version>
     <Authors>Krishneal</Authors>
     <Description>Windows wallpaper manager with VSync-paced circular reveal animations</Description>
     <RepositoryUrl>https://github.com/KD-git-code/wallpaper-cycler</RepositoryUrl>

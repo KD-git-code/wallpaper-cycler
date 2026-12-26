@@ -1,71 +1,55 @@
 # WallpaperCycle
 
-A lightweight Windows wallpaper manager inspired by riced Linux wallpaper daemons (`swww`, `hyprpaper`), featuring a smooth, VSync-paced circular reveal animation behind desktop icons and widgets.
+A lightweight Windows wallpaper manager inspired by riced Linux wallpaper daemons (`swww`, `hyprpaper`), featuring smooth, VSync-paced transitions behind desktop icons and widgets, a dual-mode animated gallery overlay, and CLI/IPC control.
 
 ## Installation
 
-Download **`WallpaperCycle-Setup-1.0.0.exe`** from [GitHub Releases](https://github.com/KD-git-code/wallpaper-cycler/releases).
+Download the latest **`WallpaperCycle-Setup-1.1.0.exe`** from [GitHub Releases](https://github.com/KD-git-code/wallpaper-cycler/releases).
 
-- Self-contained (no .NET runtime required)
-- Update-compatible (re-run newer installers to upgrade in place)
-- Gracefully handles running instances during install/update
+- Self-contained `win-x64` bundle — no separate .NET runtime required.
+- Per-user install (`%LOCALAPPDATA%\Programs\WallpaperCycle`) — no admin prompt required.
+- **Update-compatible**: Future installers automatically detect your existing installation, cleanly close any running instance, upgrade in-place while preserving settings, and relaunch the app.
 
 ## Features
 
 - **Persistent Desktop Host (Zero Flicker)**: Docks a lightweight layered child surface behind `SHELLDLL_DefView` (supporting both Windows 11 raised desktop and classic `WorkerW` layouts) with `WM_PAINT`/`WM_ERASEBKGND` backing and a `SetWinEventHook` z-order guard. Idle CPU/GPU usage is 0%, and Explorer's native wallpaper crossfade never flashes over your desktop.
-- **VSync-Paced Circular Reveal**: Zero-allocation incremental BGRA32 annulus compositor (`IrisCompositor`) with ~1.5 px anti-aliased edge blending and cubic ease-out, paced to your monitor's refresh rate via `DwmFlush`.
-- **Interruptible Transitions**: Clicking **Change now** or picking another wallpaper mid-animation smoothly snapshots the live framebuffer and reveals the next image from the current frame.
-- **Broad Image Format Support**: Off-thread parallel WIC decoding (`ImageLoader`) supporting `.jpg`, `.jpeg`, `.png`, `.bmp`, `.jfif`, `.webp`, `.tif`, and `.tiff` with aspect-fill cover scaling.
-- **Multi-Monitor & Lifecycle Aware**: Automatically handles display topology changes, session lock/unlock, shutdown/logoff wallpaper syncing, fullscreen app detection (pauses during games/videos/presentations), and single-instance enforcement.
-- **Modern Dark Settings UI & System Tray**:
-  - Live preview card with synced circular iris transition.
-  - Instant, virtualized wallpaper picker dropdown with in-memory cached background thumbnail decoding.
-  - Pin/unpin, pause/resume, shuffle (non-repeating), interval presets, animation duration slider, and **Start with Windows** integration.
+- **Riced Transition Suite**: Zero-allocation BGRA32 compositor (`TransitionCompositor`) paced to your monitor's refresh rate via `DwmFlush` (up to 4.0 s duration):
+  - **Types**: `Grow`, `Outer`, `Wipe` (configurable 0–360° angle), `Wave`, `Crossfade`, and `Random`.
+  - **Origins**: `Center`, `Cursor` (live mouse position), `TopLeft`, `TopRight`, `BottomLeft`, `BottomRight`, and `Random`.
+  - **Interruptible**: Rapidly switching wallpapers snapshots the live framebuffer and expands seamlessly from the mid-transition frame.
+- **Dual-Mode Animated Gallery (`Alt+W+G`)**:
+  - **Slideshow Carousel**: Full-screen dimmed overlay with skewed parallelogram strips, scrollwheel (up = left, down = right) & arrow-key navigation, smooth carousel glide, and staggered cascade entrance.
+  - **Searchable Grid**: Frosted dark 3-column grid modal with live filename filtering and keyboard/mouse navigation.
+- **CLI & Named-Pipe IPC**: Control the running daemon from scripts, hotkeys, or widgets:
+  ```powershell
+  WallpaperCycle.exe next
+  WallpaperCycle.exe prev
+  WallpaperCycle.exe set "C:\Wallpapers\scene.png" --transition wave --origin cursor --duration 900
+  WallpaperCycle.exe pin | unpin | pause | resume | gallery | status
+  ```
+- **Global Hotkeys** (toggleable in Settings): `Alt+W+C` (Change), `Alt+W+P` (Pin), `Alt+W+H` (Halt/Pause), `Alt+W+G` (Gallery).
+- **Smarter Library & Multi-Monitor**:
+  - Fisher-Yates shuffle bag (no repeats until every wallpaper is shown) + 50-entry history (`Previous`).
+  - Named **Wallpaper Buckets** (theme subsets) with live checklist management.
+  - Independent vs. synchronized multi-monitor mode.
+  - Off-thread parallel WIC decoding supporting `.jpg`, `.jpeg`, `.png`, `.bmp`, `.jfif`, `.webp`, `.tif`, and `.tiff`.
+- **Power & Fullscreen Awareness + Auto-Updater**: Pauses automatically during fullscreen apps or on battery power, with built-in GitHub Releases update checking and one-click silent install.
 
-## Requirements
+## Requirements (Building from Source)
 
 - Windows 10 / Windows 11
-- [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0) (with Windows Desktop runtime)
+- [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0) (Windows Desktop)
+- [Inno Setup 6](https://jrsoftware.org/isinfo.php) (for building the `.exe` installer)
 
-## Building & Running
+## Building & Testing
 
 ```powershell
 # Build Release
 dotnet build WallpaperCycle.csproj -c Release
 
-# Run the application (starts in the system tray)
-.\bin\Release\net8.0-windows\WallpaperCycle.exe
-
-# Optional: trigger an immediate wallpaper transition on launch
-.\bin\Release\net8.0-windows\WallpaperCycle.exe --now
-```
-
-## Building the Installer
-
-```powershell
-.\installer\build-installer.ps1
-```
-
-## Running Tests
-
-```powershell
+# Run unit tests (72 tests)
 dotnet test WallpaperCycle.Tests\WallpaperCycle.Tests.csproj
+
+# Build self-contained installer
+.\installer\build-installer.ps1 -Version 1.1.0
 ```
-
-The xUnit test suite (`WallpaperCycle.Tests`) covers:
-- `IrisCompositor` (incremental vs. full-frame parity, edge anti-aliasing, alpha preservation, mid-flight interrupted transitions, edge dimensions)
-- `ImageLoader` (cover-rect aspect-fill math, PNG/BMP decoding to opaque BGRA32)
-- `WallpaperLibrary` (extension filtering including `.webp`, sequential/shuffle non-repeat logic, path normalization)
-- `SettingsStore` (bounds clamping and defaults)
-
-## Project Structure
-
-- `Services/TransitionController.cs` — Persistent per-monitor desktop host, `DwmFlush` VSync loop, and `SetWinEventHook` z-order guard
-- `Services/IrisCompositor.cs` — Zero-allocation incremental circular iris compositor
-- `Services/ImageLoader.cs` — Parallel off-thread WIC image decoder and cover scaler
-- `Services/DesktopLayer.cs` — `Progman` / `SHELLDLL_DefView` / `WorkerW` host acquisition and z-order management
-- `Services/WallpaperScheduler.cs` — Timer, folder watcher, fullscreen pause, session/display event handling
-- `Services/WallpaperLibrary.cs`, `SettingsStore.cs`, `FullscreenDetector.cs`, `DesktopWallpaperService.cs`, `StartupRegistration.cs`
-- `Views/SettingsWindow.xaml(.cs)` — Settings window, synced preview, and virtualized wallpaper selector
-- `TrayService.cs` — System tray icon and quick controls
-- `Native/NativeMethods.cs` — Win32 / DWM / GDI / WinEvent P/Invoke bindings

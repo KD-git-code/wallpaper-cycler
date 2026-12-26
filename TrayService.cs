@@ -37,10 +37,13 @@ internal sealed class TrayService : IDisposable
 
         _menu = new Forms.ContextMenuStrip();
         _menu.Items.Add("Open settings", null, (_, _) => OpenSettingsRequested?.Invoke());
+        _menu.Items.Add("Open gallery (Alt+W+G)", null, (_, _) => GalleryRequested?.Invoke());
         _menu.Items.Add("Change wallpaper now", null, (_, _) => NextRequested?.Invoke());
+        _menu.Items.Add("Previous wallpaper", null, (_, _) => PreviousRequested?.Invoke());
         _menu.Items.Add(_pauseItem);
         _menu.Items.Add(_pinItem);
         _menu.Items.Add(new Forms.ToolStripSeparator());
+        _menu.Items.Add("Check for updates", null, (_, _) => CheckUpdatesRequested?.Invoke());
         _menu.Items.Add("Exit", null, (_, _) => ExitRequested?.Invoke());
 
         _icon = new Forms.NotifyIcon
@@ -54,9 +57,12 @@ internal sealed class TrayService : IDisposable
     }
 
     public event Action? OpenSettingsRequested;
+    public event Action? GalleryRequested;
     public event Action? NextRequested;
+    public event Action? PreviousRequested;
     public event Action<bool>? PauseToggled;
     public event Action<bool>? PinToggled;
+    public event Action? CheckUpdatesRequested;
     public event Action? ExitRequested;
 
     public void UpdateStatus(SchedulerStatus status)

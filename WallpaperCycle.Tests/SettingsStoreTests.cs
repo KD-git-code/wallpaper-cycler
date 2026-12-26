@@ -26,7 +26,8 @@ public sealed class SettingsStoreTests
     [InlineData(250, 250)]
     [InlineData(900, 900)]
     [InlineData(2500, 2500)]
-    [InlineData(5000, 2500)]
+    [InlineData(4000, 4000)]
+    [InlineData(5000, 4000)]
     public void Normalize_ClampsAnimationDurationMs(int input, int expected)
     {
         var settings = new AppSettings { AnimationDurationMs = input };

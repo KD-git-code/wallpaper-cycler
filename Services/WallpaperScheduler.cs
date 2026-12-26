@@ -1,6 +1,7 @@
 using System.IO;
 using System.Windows.Threading;
 using Microsoft.Win32;
+using Forms = System.Windows.Forms;
 
 namespace WallpaperCycle.Services;
 
@@ -21,6 +22,7 @@ internal sealed class WallpaperScheduler : IDisposable
     private readonly WallpaperLibrary _library;
     private readonly DesktopWallpaperService _wallpaper;
     private readonly FullscreenDetector _fullscreen;
+    private readonly PowerMonitor _power;
     private readonly TransitionController _transition;
     private readonly DispatcherTimer _timer;
     private FileSystemWatcher? _watcher;
@@ -37,13 +39,15 @@ internal sealed class WallpaperScheduler : IDisposable
         WallpaperLibrary library,
         DesktopWallpaperService wallpaper,
         FullscreenDetector fullscreen,
-        TransitionController transition)
+        TransitionController transition,
+        PowerMonitor? power = null)
     {
         _settings = settings;
         _library = library;
         _wallpaper = wallpaper;
         _fullscreen = fullscreen;
         _transition = transition;
+        _power = power ?? new PowerMonitor();
 
         _timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
         _timer.Tick += (_, _) => Tick();
@@ -57,6 +61,7 @@ internal sealed class WallpaperScheduler : IDisposable
 
     public AppSettings Settings => _settings;
     public WallpaperLibrary Library => _library;
+    public bool IsUserPaused => _userPaused;
 
     public event Action<SchedulerStatus>? StatusChanged;
     public event Action<string?, string, int>? AnimationStarted;
@@ -65,6 +70,9 @@ internal sealed class WallpaperScheduler : IDisposable
     {
         if (string.IsNullOrWhiteSpace(_settings.LastWallpaperPath))
             _settings.LastWallpaperPath = _wallpaper.GetCurrentWallpaper();
+
+        if (!string.IsNullOrWhiteSpace(_settings.LastWallpaperPath))
+            _library.RecordShown(_settings.LastWallpaperPath);
 
         ScheduleFromNow();
         _timer.Start();
@@ -110,6 +118,8 @@ internal sealed class WallpaperScheduler : IDisposable
         PushStatus(paused ? "Paused" : (_settings.IsPinned ? "Pinned" : "Running"));
     }
 
+    public void ToggleUserPaused() => SetUserPaused(!_userPaused);
+
     public void SetPinned(bool pinned)
     {
         _settings.IsPinned = pinned;
@@ -119,10 +129,40 @@ internal sealed class WallpaperScheduler : IDisposable
         PushStatus(pinned ? "Pinned" : (_userPaused ? "Paused" : "Running"));
     }
 
-    public Task ChangeNowAsync() => ChangeNowAsync(force: true);
+    public void TogglePinned() => SetPinned(!_settings.IsPinned);
+
+    public void SetActiveBucket(string? bucketName)
+    {
+        _settings.ActiveBucketName = string.IsNullOrWhiteSpace(bucketName) ? null : bucketName;
+        SettingsStore.Save(_settings);
+        _library.ResetShuffleBag();
+        _library.Refresh();
+        ScheduleFromNow();
+        var label = string.IsNullOrWhiteSpace(_settings.ActiveBucketName)
+            ? "All wallpapers"
+            : _settings.ActiveBucketName;
+        PushStatus($"Collection: {label}");
+    }
+
+    public Task ChangeNowAsync() => ChangeNowAsync(force: true, optionsOverride: null, durationOverrideMs: null);
+
+    public Task ChangeNowAsync(TransitionOptions? optionsOverride, int? durationOverrideMs = null)
+        => ChangeNowAsync(force: true, optionsOverride: optionsOverride, durationOverrideMs: durationOverrideMs);
+
+    public Task PreviousAsync()
+    {
+        var prev = _library.PickPrevious(_settings.LastWallpaperPath);
+        if (prev is null)
+        {
+            PushStatus("No previous wallpaper in history");
+            return Task.CompletedTask;
+        }
+        return ApplyPathAsync(prev, force: true, recordHistory: false, optionsOverride: null, durationOverrideMs: null);
+    }
 
     /// <summary>Apply a specific wallpaper via the normal transition pipeline.</summary>
-    public Task ChangeToAsync(string path) => ApplyPathAsync(path, force: true);
+    public Task ChangeToAsync(string path, TransitionOptions? optionsOverride = null, int? durationOverrideMs = null)
+        => ApplyPathAsync(path, force: true, recordHistory: true, optionsOverride: optionsOverride, durationOverrideMs: durationOverrideMs);
 
     public void Dispose()
     {
@@ -193,13 +233,19 @@ internal sealed class WallpaperScheduler : IDisposable
             return;
         }
 
+        if (_settings.PauseOnBattery && _power.IsOnBattery())
+        {
+            PushStatus("Paused — on battery power", fullscreenOverride: false);
+            return;
+        }
+
         if (DateTime.UtcNow >= _nextChangeUtc)
-            _ = ChangeNowAsync(force: false);
+            _ = ChangeNowAsync(force: false, optionsOverride: null, durationOverrideMs: null);
         else
             PushStatus("Running", fullscreenOverride: false);
     }
 
-    private async Task ChangeNowAsync(bool force)
+    private async Task ChangeNowAsync(bool force, TransitionOptions? optionsOverride, int? durationOverrideMs)
     {
         if (_disposed)
             return;
@@ -216,11 +262,24 @@ internal sealed class WallpaperScheduler : IDisposable
             return;
         }
 
+        if (!force && _settings.PauseOnBattery && _power.IsOnBattery())
+        {
+            PushStatus("Paused — on battery power", fullscreenOverride: false);
+            return;
+        }
+
         _library.Refresh();
         if (_library.Count == 0)
         {
             PushStatus("No images found in the wallpaper folder");
             ScheduleFromNow();
+            return;
+        }
+
+        var screens = Forms.Screen.AllScreens;
+        if (_settings.IndependentMonitors && screens.Length > 1)
+        {
+            await ApplyPerMonitorAsync(screens, force, optionsOverride, durationOverrideMs).ConfigureAwait(true);
             return;
         }
 
@@ -231,10 +290,164 @@ internal sealed class WallpaperScheduler : IDisposable
             return;
         }
 
-        await ApplyPathAsync(next, force).ConfigureAwait(true);
+        await ApplyPathAsync(next, force, recordHistory: true, optionsOverride, durationOverrideMs).ConfigureAwait(true);
     }
 
-    private async Task ApplyPathAsync(string next, bool force)
+    private TransitionOptions GetEffectiveOptions(TransitionOptions? optionsOverride)
+        => optionsOverride ?? new TransitionOptions(_settings.TransitionType, _settings.TransitionOrigin, _settings.WipeAngleDegrees);
+
+    private int GetEffectiveDurationMs(int? durationOverrideMs)
+        => Math.Clamp(durationOverrideMs ?? _settings.AnimationDurationMs, 250, 4000);
+
+    private async Task ApplyPerMonitorAsync(
+        Forms.Screen[] screens,
+        bool force,
+        TransitionOptions? optionsOverride,
+        int? durationOverrideMs)
+    {
+        if (_disposed)
+            return;
+
+        if (force)
+            _activeTransitionCts?.Cancel();
+
+        bool entered = false;
+        try
+        {
+            if (force)
+            {
+                await _runGate.WaitAsync(_shutdownCts.Token).ConfigureAwait(true);
+                entered = true;
+            }
+            else
+            {
+                entered = await _runGate.WaitAsync(0, _shutdownCts.Token).ConfigureAwait(true);
+            }
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException)
+        {
+            return;
+        }
+
+        if (!entered)
+            return;
+
+        CancellationTokenSource? transitionCts = null;
+        try
+        {
+            if (_disposed)
+                return;
+
+            transitionCts = CancellationTokenSource.CreateLinkedTokenSource(_shutdownCts.Token);
+            _activeTransitionCts = transitionCts;
+
+            var oldMap = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+            var newMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var chosen = new List<string>(screens.Length);
+
+            var fallbackOld = _settings.LastWallpaperPath;
+            if (string.IsNullOrWhiteSpace(fallbackOld) || !File.Exists(fallbackOld))
+                fallbackOld = _wallpaper.GetCurrentWallpaper();
+
+            foreach (var screen in screens)
+            {
+                var device = screen.DeviceName;
+                string? oldForScreen = null;
+                if (_settings.LastMonitorWallpapers is not null
+                    && _settings.LastMonitorWallpapers.TryGetValue(device, out var saved)
+                    && !string.IsNullOrWhiteSpace(saved)
+                    && File.Exists(saved))
+                {
+                    oldForScreen = saved;
+                }
+                else
+                {
+                    oldForScreen = fallbackOld;
+                }
+
+                var nextForScreen = _library.PickNextExcluding(oldForScreen, chosen);
+                if (nextForScreen is null || !File.Exists(nextForScreen))
+                    continue;
+
+                oldMap[device] = oldForScreen;
+                newMap[device] = nextForScreen;
+                chosen.Add(nextForScreen);
+            }
+
+            if (newMap.Count == 0)
+            {
+                PushStatus("No images found in the wallpaper folder");
+                return;
+            }
+
+            var primaryDevice = screens.FirstOrDefault(s => s.Primary)?.DeviceName ?? screens[0].DeviceName;
+            if (!newMap.TryGetValue(primaryDevice, out var newPrimary))
+                newPrimary = newMap.Values.First();
+            oldMap.TryGetValue(primaryDevice, out var oldPrimary);
+
+            var durationMs = GetEffectiveDurationMs(durationOverrideMs);
+            var options = GetEffectiveOptions(optionsOverride);
+
+            PushStatus("Animating wallpaper transition", fullscreenOverride: false);
+
+            await _transition.PlayPerMonitorAsync(
+                    oldMap,
+                    newMap,
+                    durationMs,
+                    transitionCts.Token,
+                    onAnimationStart: () => AnimationStarted?.Invoke(oldPrimary, newPrimary, durationMs),
+                    options: options)
+                .ConfigureAwait(true);
+
+            if (_disposed || transitionCts.IsCancellationRequested)
+                return;
+
+            _settings.LastMonitorWallpapers ??= new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var kv in newMap)
+                _settings.LastMonitorWallpapers[kv.Key] = kv.Value;
+
+            _settings.LastWallpaperPath = newPrimary;
+            _library.RecordShown(newPrimary);
+            SettingsStore.Save(_settings);
+            ScheduleFromNow();
+            PushStatus(_settings.IsPinned ? "Pinned" : "Running", fullscreenOverride: false);
+            Logger.Info("Applied per-monitor wallpapers: " + string.Join(", ", newMap.Select(kv => $"{kv.Key}={kv.Value}")));
+        }
+        catch (OperationCanceledException)
+        {
+            // Clean shutdown or interruption by a newer forced transition.
+        }
+        catch (Exception ex)
+        {
+            Logger.Error("Per-monitor wallpaper change failed", ex);
+            if (!_disposed && transitionCts is not { IsCancellationRequested: true })
+            {
+                ScheduleFromNow();
+                PushStatus("Last change failed — see log");
+            }
+        }
+        finally
+        {
+            if (ReferenceEquals(_activeTransitionCts, transitionCts))
+                _activeTransitionCts = null;
+            transitionCts?.Dispose();
+            try
+            {
+                _runGate.Release();
+            }
+            catch (ObjectDisposedException)
+            {
+                // Disposed during shutdown.
+            }
+        }
+    }
+
+    private async Task ApplyPathAsync(
+        string next,
+        bool force,
+        bool recordHistory = true,
+        TransitionOptions? optionsOverride = null,
+        int? durationOverrideMs = null)
     {
         if (_disposed)
             return;
@@ -290,18 +503,24 @@ internal sealed class WallpaperScheduler : IDisposable
             if (string.IsNullOrWhiteSpace(oldPath) || !File.Exists(oldPath))
                 oldPath = _wallpaper.GetCurrentWallpaper();
 
+            var durationMs = GetEffectiveDurationMs(durationOverrideMs);
+            var options = GetEffectiveOptions(optionsOverride);
+
             await _transition.PlayAsync(
                     oldPath,
                     next,
-                    _settings.AnimationDurationMs,
+                    durationMs,
                     transitionCts.Token,
-                    onAnimationStart: () => AnimationStarted?.Invoke(oldPath, next, _settings.AnimationDurationMs))
+                    onAnimationStart: () => AnimationStarted?.Invoke(oldPath, next, durationMs),
+                    options: options)
                 .ConfigureAwait(true);
 
             if (_disposed || transitionCts.IsCancellationRequested)
                 return;
 
             _settings.LastWallpaperPath = next;
+            if (recordHistory)
+                _library.RecordShown(next);
             SettingsStore.Save(_settings);
             ScheduleFromNow();
             PushStatus(_settings.IsPinned ? "Pinned" : "Running", fullscreenOverride: false);
